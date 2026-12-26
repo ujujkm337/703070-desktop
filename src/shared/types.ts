@@ -81,6 +81,8 @@ export interface StoredMessage {
   attachments?: AttachmentMeta[];
   createdAt: number;
   error?: string;
+  stopped?: boolean;
+  interrupted?: boolean;
 }
 
 export interface StoredChat {
@@ -178,6 +180,7 @@ export interface UpdateInfo {
 
 export type ChatStreamEvent =
   | { streamId: string; type: 'chunk'; payload: unknown }
+  | { streamId: string; type: 'status'; message: string }
   | { streamId: string; type: 'error'; message: string }
   | { streamId: string; type: 'done' };
 

@@ -30,6 +30,8 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
+let chatMode: 'ok' | 'flaky' | 'partial' = 'ok';
+let chatAttempts = 0;
 
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -61,6 +63,17 @@ beforeAll(async () => {
       req.on('data', (c) => chunks.push(c as Buffer));
       req.on('end', () => {
         lastChatBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        chatAttempts += 1;
+        if (chatMode === 'flaky' && chatAttempts === 1) {
+          req.socket.destroy();
+          return;
+        }
+        if (chatMode === 'partial') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'частичный ответ' } }] })}\n\n`);
+          setTimeout(() => res.socket?.destroy(), 25);
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         const events = [
           { choices: [{ delta: { reasoning_content: 'plan ', content: '<think>inner ' } }] },
@@ -148,5 +161,49 @@ describe('ApiClient против локального мока', () => {
   it('мёртвый customBase — понятная ошибка без fallback на прод', async () => {
     const client = new ApiClient({ customBase: 'http://127.0.0.1:1', userAgent: 'test/0' });
     await expect(client.deviceStart('test')).rejects.toThrow(/127\.0\.0\.1:1/);
+  });
+
+  it('chatStream: обрыв до первого чанка — повтор на следующем круге тем же хостом', async () => {
+    chatMode = 'flaky';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      const statuses: string[] = [];
+      const final = await client.chatStream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => undefined,
+        onStatus: (m) => statuses.push(m),
+      });
+      expect(final.content).toContain('answer');
+      expect(chatAttempts).toBe(2);
+      expect(statuses.some((s) => s.includes('Попытка'))).toBe(true);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: обрыв посреди стрима не повторяется, partial содержит полученный текст', async () => {
+    chatMode = 'partial';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      let caught: unknown = null;
+      try {
+        await client.chatStream({
+          messages: [{ role: 'user', content: 'hi' }],
+          onChunk: () => undefined,
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).not.toBeNull();
+      const partial = (caught as { partial?: { content: string } }).partial;
+      expect(partial?.content).toContain('частичный');
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
   });
 });

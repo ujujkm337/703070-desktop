@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { LiveAccumulator, runAgentLoop, type AgentDeps } from './agent';
+import { LiveAccumulator, StreamInterruptedError, runAgentLoop, type AgentDeps } from './agent';
 import type { ChatFinalResult, LlmMessage, ToolCall } from '../shared/types';
 
 function call(name: string, args: unknown, id = 'call_1'): ToolCall {
@@ -135,5 +135,41 @@ describe('LiveAccumulator', () => {
     const final = acc.finish({ content: 'a <think>secret</think>b', reasoning: 'r', toolCalls: [], finishReason: 'stop' });
     expect(final.content).toBe('a b');
     expect(final.reasoning).toContain('secret');
+  });
+});
+
+describe('runAgentLoop: обрыв стрима', () => {
+  it('ошибка с partial превращается в StreamInterruptedError с сохранённым текстом', async () => {
+    const deps: AgentDeps = {
+      isAborted: () => false,
+      streamChat: async () => {
+        const err = new Error('socket hang up') as Error & {
+          partial?: { content: string; reasoning: string };
+        };
+        err.partial = { content: 'начало ответа', reasoning: '' };
+        throw err;
+      },
+      executeTool: async () => '{}',
+    };
+    let caught: unknown = null;
+    try {
+      await runAgentLoop([{ role: 'user', content: 'hi' }], deps);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(StreamInterruptedError);
+    expect((caught as StreamInterruptedError).partial.content).toBe('начало ответа');
+  });
+
+  it('ошибка без partial пробрасывается как есть', async () => {
+    const sentinel = new Error('boom');
+    const deps: AgentDeps = {
+      isAborted: () => false,
+      streamChat: async () => {
+        throw sentinel;
+      },
+      executeTool: async () => '{}',
+    };
+    await expect(runAgentLoop([{ role: 'user', content: 'hi' }], deps)).rejects.toBe(sentinel);
   });
 });

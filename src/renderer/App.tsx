@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import RichText from './markdown';
-import { LiveAccumulator, runAgentLoop } from './agent';
+import { LiveAccumulator, StreamInterruptedError, runAgentLoop } from './agent';
 import { unifiedDiff } from '../shared/diff';
+import { toUserErrorMessage } from '../shared/errors';
 import { assessCommand, truncateChars } from '../shared/tools';
 import { FALLBACK_BASE, PRIMARY_BASE } from '../shared/api';
 import type {
@@ -260,6 +261,7 @@ export default function App() {
   const [input, setInput] = useState('');
   const [composerAttachments, setComposerAttachments] = useState<PickedAttachment[]>([]);
   const [streaming, setStreaming] = useState(false);
+  const [streamNote, setStreamNote] = useState('');
   const [preview, setPreview] = useState<ReadToolResult | null>(null);
 
   const [showLogin, setShowLogin] = useState(false);
@@ -295,6 +297,9 @@ export default function App() {
   const currentAssistantIdRef = useRef<string | null>(null);
   const attachmentDataRef = useRef<Map<string, PickedAttachment[]>>(new Map());
   const projectDirtyRef = useRef(false);
+  const syncFailRef = useRef(0);
+  const syncRetryAtRef = useRef(0);
+  const syncRetryTimerRef = useRef<number | null>(null);
 
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -356,11 +361,25 @@ export default function App() {
       const res = await desktop.remoteStatePut(buildStateSnapshot());
       const updatedAt = res.updatedAt;
       if (typeof updatedAt === 'number') localSavedAtRef.current = updatedAt;
+      syncFailRef.current = 0;
+      if (syncRetryTimerRef.current !== null) {
+        window.clearTimeout(syncRetryTimerRef.current);
+        syncRetryTimerRef.current = null;
+      }
       setSyncError(null);
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : String(err));
+      syncFailRef.current += 1;
+      const delay = Math.min(120_000, 4000 * 2 ** Math.min(5, syncFailRef.current));
+      syncRetryAtRef.current = Date.now() + delay;
+      setSyncError(`${toUserErrorMessage(err)} (повтор через ${Math.round(delay / 1000)} с)`);
+      if (syncRetryTimerRef.current !== null) window.clearTimeout(syncRetryTimerRef.current);
+      syncRetryTimerRef.current = window.setTimeout(() => {
+        syncRetryTimerRef.current = null;
+        void pushRemote();
+      }, delay);
     }
   }, [desktop, buildStateSnapshot]);
+
 
   const pullRemote = useCallback(async (): Promise<void> => {
     if (!desktop || !authRef.current?.loggedIn) return;
@@ -393,18 +412,22 @@ export default function App() {
       remoteReadyRef.current = true;
     } catch (err) {
       remoteReadyRef.current = true;
-      setSyncError(err instanceof Error ? err.message : String(err));
+      setSyncError(toUserErrorMessage(err));
     }
   }, [desktop, pushRemote]);
 
-  // debounce-синхронизация в аккаунт
+  // debounce-синхронизация в аккаунт (с backoff при ошибках, чтобы не спамить сервер)
   useEffect(() => {
     if (!auth?.loggedIn || !remoteReadyRef.current) return;
+    const now = Date.now();
+    const retryWait = syncRetryAtRef.current > now ? syncRetryAtRef.current - now : 0;
+    const wait = Math.min(120_000, Math.max(1500, retryWait));
     const timer = window.setTimeout(() => {
       void pushRemote();
-    }, 1500);
+    }, wait);
     return () => window.clearTimeout(timer);
   }, [chats, activeId, settings, projectPath, auth, pushRemote]);
+
 
   const checkHealth = useCallback(async (): Promise<HealthInfo | null> => {
     if (!desktop) return null;
@@ -418,7 +441,7 @@ export default function App() {
         ok: false,
         base: null,
         tried: [],
-        error: err instanceof Error ? err.message : String(err),
+        error: toUserErrorMessage(err),
       };
       setConn(info);
       return info;
@@ -471,7 +494,7 @@ export default function App() {
       } catch (err) {
         if (!cancelled) {
           setAuthChecked(true);
-          setBanner(err instanceof Error ? err.message : String(err));
+          setBanner(toUserErrorMessage(err));
         }
       }
     })();
@@ -651,12 +674,19 @@ export default function App() {
     ];
   }
 
-  function historyToLlm(chat: StoredChat): LlmMessage[] {
+  function historyToLlm(chat: StoredChat, opts: { excludeId?: string } = {}): LlmMessage[] {
     const recent = chat.messages.slice(-MAX_HISTORY_MESSAGES);
     const out: LlmMessage[] = [];
     for (const m of recent) {
-      if (m.role === 'user') out.push({ role: 'user', content: buildUserLlmContent(m) });
-      else {
+      if (opts.excludeId && m.id === opts.excludeId) continue;
+      if (m.role === 'user') {
+        out.push({ role: 'user', content: buildUserLlmContent(m) });
+      } else {
+        // Оборванные и неудавшиеся ответы не попадают в контекст: иначе тексты
+        // ошибок уезжают провайдеру как будто это настоящие реплики ассистента.
+        if (m.interrupted) continue;
+        if (m.error && !m.stopped) continue;
+        if (!m.content && !m.stopped) continue;
         out.push({
           role: 'assistant',
           content: m.content ? m.content : null,
@@ -665,6 +695,7 @@ export default function App() {
     }
     return out;
   }
+
 
   async function beginLogin(): Promise<void> {
     setLoginBusy(true);
@@ -680,7 +711,7 @@ export default function App() {
     } catch (err) {
       setLoginBusy(false);
       setLoginProgress('');
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -737,7 +768,7 @@ export default function App() {
       setPreview(null);
       showToast(info.path ? `Проект открыт: ${info.path}` : 'Проект закрыт');
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -746,7 +777,7 @@ export default function App() {
       const info = await desktop!.projectTree();
       await refreshProjectInfo(info);
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -755,7 +786,7 @@ export default function App() {
       const picked = await desktop!.pickAttachments();
       if (picked.length > 0) setComposerAttachments((prev) => [...prev, ...picked]);
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -764,30 +795,46 @@ export default function App() {
       const res = await desktop!.toolRead(rel);
       setPreview(res);
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
   async function streamViaIpc(
     messages: LlmMessage[],
     onDelta: (d: { content: string; reasoning: string }) => void,
+    onStatus?: (note: string) => void,
   ): Promise<ChatFinalResult> {
     const streamId = makeId('stream');
     currentStreamIdRef.current = streamId;
     const acc = new LiveAccumulator();
     const off = desktop!.onChatEvent((ev) => {
-      if (ev.streamId !== streamId || ev.type !== 'chunk') return;
+      if (ev.streamId !== streamId) return;
+      if (ev.type === 'status') {
+        onStatus?.(ev.message);
+        return;
+      }
+      if (ev.type !== 'chunk') return;
       const delta = acc.applyChunk(ev.payload);
       if (delta.content || delta.reasoning) onDelta(delta);
     });
     try {
       const finalRaw = await desktop!.chatStart(streamId, messages);
       return acc.finish(finalRaw);
+    } catch (err) {
+      // Текст до обрыва живёт в аккумуляторе рендерера — пробрасываем его наверх,
+      // чтобы UI показал частичный ответ и кнопку «Продолжить».
+      const partial = { content: acc.content, reasoning: acc.reasoning };
+      const aborted = err instanceof Error && err.name === 'AbortError';
+      if (!aborted && (partial.content || partial.reasoning) && err && typeof err === 'object') {
+        (err as { partial?: typeof partial }).partial = partial;
+      }
+      throw err;
     } finally {
       off();
       if (currentStreamIdRef.current === streamId) currentStreamIdRef.current = null;
     }
   }
+
 
   async function executeToolFromModel(
     name: string,
@@ -845,7 +892,7 @@ export default function App() {
           current = existing.content;
           exists = existing.exists;
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
+          const message = toUserErrorMessage(err);
           finish('error', message);
           return JSON.stringify({ error: message });
         }
@@ -893,9 +940,85 @@ export default function App() {
       finish('error', `Неизвестный инструмент: ${name}`);
       return JSON.stringify({ error: `Неизвестный инструмент: ${name}` });
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = toUserErrorMessage(err);
       finish('error', message);
       return JSON.stringify({ error: message });
+    }
+  }
+
+  function chatById(chatId: string): StoredChat | undefined {
+    return chatsRef.current.find((c) => c.id === chatId);
+  }
+
+  async function runGeneration(
+    chatId: string,
+    assistantMsgId: string,
+    llmMessages: LlmMessage[],
+    opts: { appendToExisting?: boolean } = {},
+  ): Promise<void> {
+    abortRef.current = false;
+    projectDirtyRef.current = false;
+    currentAssistantIdRef.current = assistantMsgId;
+    setStreaming(true);
+    setStreamNote('');
+    try {
+      const result = await runAgentLoop(llmMessages, {
+        onDelta: (d) => {
+          if (d.content || d.reasoning) setStreamNote('');
+          updateAssistant((m) => ({
+            ...m,
+            content: m.content + d.content,
+            reasoning: (m.reasoning || '') + d.reasoning,
+          }));
+        },
+        streamChat: (messages, onDelta) =>
+          streamViaIpc(messages, onDelta, (note) => setStreamNote(note)),
+        executeTool: (name, args, call) => executeToolFromModel(name, args, call.id),
+        isAborted: () => abortRef.current,
+      });
+      updateAssistant((m) => {
+        let content = opts.appendToExisting
+          ? m.content + (result.content || '')
+          : result.content || m.content;
+        if (result.notice) content += `\n\n${result.notice}`;
+        if (!content.trim() && (m.toolEvents?.length || 0) > 0) {
+          content = 'Готово — см. карточки инструментов выше.';
+        }
+        return {
+          ...m,
+          content,
+          reasoning: opts.appendToExisting
+            ? (m.reasoning || '') + (result.reasoning || '')
+            : result.reasoning || m.reasoning,
+          error: undefined,
+          interrupted: undefined,
+          stopped: undefined,
+        };
+      });
+    } catch (err) {
+      const aborted = abortRef.current || (err instanceof Error && err.name === 'AbortError');
+      if (aborted) {
+        updateAssistant((m) => ({ ...m, stopped: true, error: undefined, interrupted: undefined }));
+      } else if (err instanceof StreamInterruptedError) {
+        updateAssistant((m) => ({
+          ...m,
+          content: m.content || err.partial.content,
+          reasoning: m.reasoning || err.partial.reasoning,
+          interrupted: true,
+          error: undefined,
+        }));
+        showToast('Соединение оборвалось посреди ответа. Текст до обрыва сохранён — кнопка «Продолжить ответ» под сообщением.');
+      } else {
+        updateAssistant((m) => ({ ...m, error: toUserErrorMessage(err) }));
+      }
+    } finally {
+      setStreaming(false);
+      setStreamNote('');
+      currentAssistantIdRef.current = null;
+      if (projectDirtyRef.current) {
+        projectDirtyRef.current = false;
+        void refreshTree();
+      }
     }
   }
 
@@ -912,9 +1035,6 @@ export default function App() {
         return;
       }
     }
-
-    abortRef.current = false;
-    projectDirtyRef.current = false;
 
     const chatId = activeIdRef.current || activeChat?.id;
     if (!chatId || !activeChat) return;
@@ -936,7 +1056,6 @@ export default function App() {
       toolEvents: [],
       createdAt: Date.now(),
     };
-    currentAssistantIdRef.current = assistantMsg.id;
 
     const chatWithUser: StoredChat = {
       ...activeChat,
@@ -950,51 +1069,54 @@ export default function App() {
     );
     setInput('');
     setComposerAttachments([]);
-    setStreaming(true);
 
     const llmMessages: LlmMessage[] = [
       { role: 'system', content: buildSystemPrompt() },
       ...historyToLlm(chatWithUser),
     ];
-
-    try {
-      const result = await runAgentLoop(llmMessages, {
-        onDelta: (d) => {
-          updateAssistant((m) => ({
-            ...m,
-            content: m.content + d.content,
-            reasoning: (m.reasoning || '') + d.reasoning,
-          }));
-        },
-        streamChat: (messages, onDelta) => streamViaIpc(messages, onDelta),
-        executeTool: (name, args, call) => executeToolFromModel(name, args, call.id),
-        isAborted: () => abortRef.current,
-      });
-      updateAssistant((m) => {
-        let content = result.content || m.content;
-        if (result.notice) content += `\n\n${result.notice}`;
-        if (!content.trim() && (m.toolEvents?.length || 0) > 0) {
-          content = 'Готово — см. карточки инструментов выше.';
-        }
-        return { ...m, content, reasoning: result.reasoning || m.reasoning, error: undefined };
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      const aborted = abortRef.current || err instanceof Error && err.name === 'AbortError';
-      updateAssistant((m) => ({
-        ...m,
-        error: aborted ? 'Генерация остановлена пользователем.' : message,
-      }));
-      if (!aborted) setBanner(message);
-    } finally {
-      setStreaming(false);
-      currentAssistantIdRef.current = null;
-      if (projectDirtyRef.current) {
-        projectDirtyRef.current = false;
-        void refreshTree();
-      }
-    }
+    await runGeneration(chatId, assistantMsg.id, llmMessages);
   }
+
+  function retryGeneration(msgId: string): void {
+    if (streaming) return;
+    const chatId = activeIdRef.current;
+    const chat = chatId ? chatById(chatId) : undefined;
+    if (!chatId || !chat) return;
+    updateChatMessages(chatId, (msgs) =>
+      msgs.map((m) =>
+        m.id === msgId
+          ? { ...m, error: undefined, interrupted: undefined, stopped: undefined, content: '', reasoning: undefined, toolEvents: [] }
+          : m,
+      ),
+    );
+    const llmMessages: LlmMessage[] = [
+      { role: 'system', content: buildSystemPrompt() },
+      ...historyToLlm(chat, { excludeId: msgId }),
+    ];
+    void runGeneration(chatId, msgId, llmMessages);
+  }
+
+  function continueGeneration(msgId: string): void {
+    if (streaming) return;
+    const chatId = activeIdRef.current;
+    const chat = chatId ? chatById(chatId) : undefined;
+    const target = chat?.messages.find((m) => m.id === msgId);
+    if (!chatId || !chat || !target) return;
+    const partial = target.content || '';
+    updateChatMessages(chatId, (msgs) =>
+      msgs.map((m) => (m.id === msgId ? { ...m, interrupted: undefined, error: undefined, stopped: undefined } : m)),
+    );
+    const llmMessages: LlmMessage[] = [
+      { role: 'system', content: buildSystemPrompt() },
+      ...historyToLlm(chat, { excludeId: msgId }),
+      {
+        role: 'user',
+        content: `Твой предыдущий ответ оборвался из-за обрыва соединения. Вот его начало:\n\n${partial}\n\nПродолжи ответ ровно с места обрыва: без повторов уже написанного и без упоминания обрыва.`,
+      },
+    ];
+    void runGeneration(chatId, msgId, llmMessages, { appendToExisting: true });
+  }
+
 
   function stopGeneration(): void {
     abortRef.current = true;
@@ -1018,7 +1140,7 @@ export default function App() {
       setMainInfo(info);
       await checkHealth();
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -1030,7 +1152,7 @@ export default function App() {
       await checkHealth();
       showToast('Сохранённый хост сброшен — при следующем запросе выберем рабочий автоматически.');
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     }
   }
 
@@ -1043,7 +1165,7 @@ export default function App() {
       else if (info.available) showToast(`Доступно обновление ${info.latestVersion}`);
       else showToast('Установлена последняя версия.');
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     } finally {
       setUpdateBusy(false);
     }
@@ -1056,7 +1178,7 @@ export default function App() {
       const res = await desktop!.updateVerifyFile();
       setVerifyInfo(res);
     } catch (err) {
-      setBanner(err instanceof Error ? err.message : String(err));
+      setBanner(toUserErrorMessage(err));
     } finally {
       setVerifyBusy(false);
     }
@@ -1189,7 +1311,7 @@ export default function App() {
           </div>
           <div className="row spread">
             <span className="mono" style={{ fontSize: 9, color: 'var(--muted)' }}>
-              V{mainInfo?.appVersion || '0.1.0'}
+              V{mainInfo?.appVersion || '0.1.1'}
             </span>
             <button type="button" className="btn small ghost" onClick={() => setShowSettings(true)}>
               Настройки
@@ -1301,7 +1423,7 @@ export default function App() {
                       </div>
                     ) : streaming && msg.role === 'assistant' && msg.id === currentAssistantIdRef.current ? (
                       <div className="msg-content" style={{ color: 'var(--muted)' }}>
-                        Модель думает…
+                        {streamNote || 'Модель думает…'}
                       </div>
                     ) : null}
                     {(msg.toolEvents || []).map((ev) => (
@@ -1337,7 +1459,27 @@ export default function App() {
                         &nbsp;стриминг…
                       </span>
                     ) : null}
-                    {msg.error ? <div className="msg-error">{msg.error}</div> : null}
+                    {msg.stopped ? (
+                      <div className="msg-notice">Генерация остановлена пользователем. Написанное выше при желании можно дополнить следующим сообщением.</div>
+                    ) : null}
+                    {msg.interrupted ? (
+                      <div className="msg-notice warn">
+                        <span>Соединение оборвалось посреди ответа — сохранён текст до обрыва.</span>
+                        <button type="button" className="mini-btn" onClick={() => continueGeneration(msg.id)} disabled={streaming}>
+                          Продолжить ответ
+                        </button>
+                      </div>
+                    ) : null}
+                    {msg.error ? (
+                      <div className="msg-error">
+                        <span>{msg.error}</span>
+                        {msg.role === 'assistant' ? (
+                          <button type="button" className="mini-btn" onClick={() => retryGeneration(msg.id)} disabled={streaming}>
+                            Повторить
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
                   </div>
                 </div>
               ))
@@ -1444,7 +1586,7 @@ export default function App() {
                 {tree.length > 0 ? (
                   <TreeView nodes={tree} depth={0} selectedRel={preview?.rel || null} onFile={(rel) => void openPreview(rel)} />
                 ) : (
-                  <div className="inspector-empty">Файлов не видно (пустая папка или всё скрыто фильтрами).</div>
+                  <div className="inspector-empty">В этой папке пока нет файлов. Попроси агента создать первый файл в чате — например: «Создай README.md с описанием проекта».</div>
                 )}
               </div>
               {preview ? (
@@ -1617,7 +1759,7 @@ export default function App() {
                                   showToast('API-ключ получен и сохранён');
                                 } else showToast('Не удалось получить ключ — проверь сеть');
                               })
-                              .catch((err) => setBanner(err instanceof Error ? err.message : String(err)));
+                              .catch((err) => setBanner(toUserErrorMessage(err)));
                           }}
                         >
                           Получить API-ключ

@@ -579,6 +579,35 @@ select:focus-visible {
   padding: 7px 10px;
   font-size: 12px;
   font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.msg-error span {
+  flex: 1;
+}
+
+.msg-notice {
+  margin-top: 8px;
+  border: 2px solid var(--line);
+  color: var(--muted);
+  background: var(--paper-2);
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.msg-notice.warn {
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+.msg-notice span {
+  flex: 1;
 }
 
 .attach-chips {

@@ -1,4 +1,59 @@
 // Понятные русские ошибки сети и HTTP для UI и мейн-процесса.
+// Тексты идемпотентны: уже объяснённая ошибка повторным вызовом не оборачивается ещё раз.
+
+const IPC_PREFIX_RE = /^Error invoking remote method '[^']+':\s*/;
+
+/** Снимает служебные обёртки Electron IPC и повторные «Error: » из текста ошибки. */
+export function cleanErrorMessage(raw: string): string {
+  let s = String(raw ?? '').trim();
+  for (let i = 0; i < 6; i += 1) {
+    const stripped = s.replace(IPC_PREFIX_RE, '').replace(/^Error:\s*/, '');
+    if (stripped === s) break;
+    s = stripped.trim();
+  }
+  // Склеенные обёртки вида «...: Error: ...» (двойной explain в старых версиях)
+  s = s.replace(/:\s*Error:\s*/g, ': ').trim();
+  // «Сеть недоступна: <уже объяснённый текст>» — оставляем только объяснённый текст
+  for (let i = 0; i < 3; i += 1) {
+    const m = s.match(/^Сеть недоступна:\s+(.+)$/s);
+    if (m && isExplained(m[1])) s = m[1].trim();
+    else break;
+  }
+  return s;
+}
+
+const EXPLAINED_PREFIXES = [
+  'Таймаут:',
+  'Сеть недоступна:',
+  'Соединение',
+  'Не удалось связаться',
+  'Не удалось получить',
+  'Не удалось запросить',
+  'Генерация остановлена',
+  'DNS',
+  'Поток ответа заглох',
+  'Проблема с TLS',
+  'Сервер отклонил',
+  'Требуется вход',
+  'Доступ запрещён',
+  'Эндпоинт не найден',
+  'Запрос слишком большой',
+  'Лимит запросов',
+  'Внутренняя ошибка',
+  'Провайдеры сейчас недоступны',
+  'Сервер не успел',
+  'Ошибка сервера',
+  'Сессия истекла',
+  'Сначала войди',
+  'Состояние чатов больше лимита',
+  'Сервер вернул',
+  'Папка проекта не найдена',
+  'Это не папка',
+];
+
+function isExplained(s: string): boolean {
+  return EXPLAINED_PREFIXES.some((p) => s.startsWith(p));
+}
 
 export function explainHttpError(status: number, bodyText: string): string {
   let detail = '';
@@ -10,7 +65,7 @@ export function explainHttpError(status: number, bodyText: string): string {
     else if (typeof parsed.error === 'string') detail = parsed.error;
     else if (typeof parsed.message === 'string') detail = parsed.message;
   } catch {
-    detail = String(bodyText || '').trim().slice(0, 300);
+    detail = cleanErrorMessage(String(bodyText || '')).slice(0, 300);
   }
   const base = httpStatusText(status);
   return detail ? `${base} (${detail})` : base;
@@ -43,13 +98,15 @@ function httpStatusText(status: number): string {
 }
 
 export function explainNetworkError(err: unknown): string {
-  const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? 'unknown error');
+  const raw = cleanErrorMessage(err instanceof Error ? err.message : String(err ?? 'unknown error'));
+  if (!raw) return 'Сеть недоступна. Проверь интернет и попробуй ещё раз.';
+  if (isExplained(raw)) return raw;
   const lower = raw.toLowerCase();
   if (lower.includes('abort') || lower.includes('aborted') || lower.includes('запрос отменён')) {
     return 'Генерация остановлена пользователем.';
   }
   if (lower.includes('etimedout') || lower.includes('timeout') || lower.includes('timed out') || lower.includes('deadline')) {
-    return 'Таймаут: сервер не ответил вовремя. В РФ путь до api.703070.xyz иногда режется — приложение попробует запасной хост workers.dev.';
+    return 'Таймаут: сервер не ответил вовремя. В РФ путь до api.703070.xyz иногда режется — приложение попробует запасной хост workers.dev и повторит запрос.';
   }
   if (lower.includes('econnrefused') || lower.includes('connection refused')) {
     return 'Соединение отклонено. Сервер недоступен с этой сети.';
@@ -75,6 +132,24 @@ export function explainNetworkError(err: unknown): string {
   return `Сеть недоступна: ${truncate(raw, 220)}`;
 }
 
+const NETWORKISH_RE =
+  /(etimedout|timeout|timed out|econnreset|econnrefused|enotfound|getaddrinfo|eai_again|socket hang up|epipe|econnaborted|connection reset|connection refused|network|fetch failed|cert|tls|ssl|idle)/;
+
+/**
+ * Финальное сообщение для UI из любой ошибки (включая IPC-обёрнутую).
+ * Уже понятный русский текст пропускает как есть; сетевые коды объясняет;
+ * остальные прикладные сообщения оставляет без «Сеть недоступна:» обёртки.
+ */
+export function toUserErrorMessage(err: unknown): string {
+  if (isAbortError(err)) return 'Генерация остановлена пользователем.';
+  if (err instanceof HttpRequestError) return cleanErrorMessage(err.message);
+  const raw = cleanErrorMessage(err instanceof Error ? err.message : String(err ?? ''));
+  if (!raw) return 'Что-то пошло не так. Попробуй ещё раз.';
+  if (isExplained(raw)) return raw;
+  if (NETWORKISH_RE.test(raw.toLowerCase())) return explainNetworkError(new Error(raw));
+  return raw;
+}
+
 function truncate(s: string, max: number): string {
   return s.length <= max ? s : `${s.slice(0, max)}…`;
 }
@@ -93,5 +168,10 @@ export class HttpRequestError extends Error {
 export function isAbortError(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: string; message?: string; code?: string };
-  return e.name === 'AbortError' || e.code === 'ABORT_ERR' || /abort/i.test(e.message || '');
+  return (
+    e.name === 'AbortError' ||
+    e.code === 'ABORT_ERR' ||
+    /abort/i.test(e.message || '') ||
+    /генерация остановлена/i.test(e.message || '')
+  );
 }

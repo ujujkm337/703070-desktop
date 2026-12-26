@@ -535,6 +535,7 @@ function registerIpc(): void {
         apiKey: secrets?.gatewayKey || undefined,
         signal: controller.signal as unknown as AbortLike,
         onChunk: (chunk) => sendChatEvent({ streamId, type: 'chunk', payload: chunk }),
+        onStatus: (message) => sendChatEvent({ streamId, type: 'status', message }),
       });
       sendChatEvent({ streamId, type: 'done' });
       return final;

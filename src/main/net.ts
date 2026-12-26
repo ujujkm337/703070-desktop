@@ -17,7 +17,7 @@ export { PRIMARY_BASE, FALLBACK_BASE, GITHUB_OWNER, GITHUB_REPO } from '../share
 import { FALLBACK_BASE, PRIMARY_BASE } from '../shared/api';
 
 export const CONNECT_TIMEOUT_MS = 8_000;
-export const HEADER_TIMEOUT_MS = 30_000;
+export const HEADER_TIMEOUT_MS = 90_000; // шлюз при failover провайдеров может отвечать долго
 export const IDLE_TIMEOUT_MS = 75_000;
 export const JSON_TIMEOUT_MS = 20_000;
 
@@ -71,6 +71,10 @@ function networkTimeoutError(base: string, path: string, ms: number): Error {
   const err = new Error(`timeout after ${ms}ms for ${base}${path}`) as Error & { code?: string };
   err.code = 'ETIMEDOUT';
   return err;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
 function rawRequestText(
@@ -418,34 +422,57 @@ export class ApiClient {
     apiKey?: string;
     signal?: AbortLike;
     onChunk: (chunk: unknown) => void;
+    onStatus?: (message: string) => void;
   }): Promise<ChatFinalResult> {
     const bases = this.bases;
     let lastErr: unknown = null;
-    for (const base of bases) {
-      let sawChunk = false;
-      try {
-        const final = await this.chatStreamOnce(base, args, () => {
-          sawChunk = true;
-        });
-        this.rememberBase(base);
-        return final;
-      } catch (err) {
-        lastErr = err;
-        if (args.signal?.aborted) throw err;
-        const retryableHttp =
-          err instanceof HttpRequestError && [404, 502, 503].includes(err.status);
-        if (sawChunk) throw err;
-        if (err instanceof HttpRequestError && !retryableHttp) throw err;
-        // иначе пробуем следующий хост
+    let attempt = 0;
+    const totalAttempts = bases.length * 2;
+    for (let round = 0; round < 2; round += 1) {
+      for (const base of bases) {
+        attempt += 1;
+        let sawChunk = false;
+        try {
+          if (attempt > 1) {
+            let host = base;
+            try {
+              host = new URL(base).hostname;
+            } catch {
+              // оставляем base как есть
+            }
+            args.onStatus?.(`Попытка ${attempt}/${totalAttempts}: ${host}…`);
+          }
+          const final = await this.chatStreamOnce(base, args, () => {
+            sawChunk = true;
+          });
+          this.rememberBase(base);
+          return final;
+        } catch (err) {
+          lastErr = err;
+          if (args.signal?.aborted) throw err;
+          if (sawChunk) throw err;
+          const retryableHttp =
+            err instanceof HttpRequestError && [404, 502, 503].includes(err.status);
+          if (err instanceof HttpRequestError && !retryableHttp) throw err;
+          if (attempt < totalAttempts) await sleep(1200);
+          // иначе пробуем следующий хост / следующий круг
+        }
       }
     }
     if (lastErr instanceof HttpRequestError) throw lastErr;
     throw new Error(explainNetworkError(lastErr));
   }
 
+
   private chatStreamOnce(
     base: string,
-    args: { messages: LlmMessage[]; apiKey?: string; signal?: AbortLike; onChunk: (chunk: unknown) => void },
+    args: {
+      messages: LlmMessage[];
+      apiKey?: string;
+      signal?: AbortLike;
+      onChunk: (chunk: unknown) => void;
+      onStatus?: (message: string) => void;
+    },
     markChunk: () => void,
   ): Promise<ChatFinalResult> {
     return new Promise((resolve, reject) => {
@@ -486,6 +513,22 @@ export class ApiClient {
         if (settled) return;
         settled = true;
         clearTimers();
+        // Сохраняем уже полученный текст на ошибке: вызывающий сможет показать
+        // его пользователю и предложить продолжить, а не терять ответ целиком.
+        try {
+          if (err && typeof err === 'object') {
+            const partial = {
+              content: state.content,
+              reasoning: state.reasoning,
+              toolCalls: accumulatedToolCalls(state),
+            };
+            if (partial.content || partial.reasoning || partial.toolCalls.length > 0) {
+              (err as { partial?: typeof partial }).partial = partial;
+            }
+          }
+        } catch {
+          // ignore
+        }
         reject(err);
       };
       const armIdle = () => {

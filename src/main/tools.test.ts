@@ -72,3 +72,26 @@ describe('project tools', () => {
     await expect(runCommandTool(root, 'rm -f some-file.txt')).rejects.toThrow(/Опасная команда/);
   });
 });
+
+describe('listTree: корни папок', () => {
+  it('пустая папка даёт пустое дерево, а не ошибку', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tree-empty-'));
+    try {
+      expect(listTree(dir)).toEqual([]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('нечитаемый корень бросает понятную ошибку вместо тихого []', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tree-noread-'));
+    fs.writeFileSync(path.join(dir, 'a.txt'), 'hi');
+    fs.chmodSync(dir, 0o000);
+    try {
+      expect(() => listTree(dir)).toThrow(/Не удалось прочитать папку проекта/);
+    } finally {
+      fs.chmodSync(dir, 0o755);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

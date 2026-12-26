@@ -60,11 +60,14 @@ export function safeResolve(rootInput: string, relInput: string): string {
 export function listTree(rootInput: string, maxDepth = 5, maxEntries = 600): TreeNode[] {
   const root = assertProjectRoot(rootInput);
   let count = 0;
-  const walk = (dir: string, relBase: string, depth: number): TreeNode[] => {
+  const walk = (dir: string, relBase: string, depth: number, isRoot = false): TreeNode[] => {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
+    } catch (err) {
+      if (isRoot) {
+        throw new Error(`Не удалось прочитать папку проекта: ${err instanceof Error ? err.message : String(err)}`);
+      }
       return [];
     }
     entries.sort((a, b) => {
@@ -99,7 +102,7 @@ export function listTree(rootInput: string, maxDepth = 5, maxEntries = 600): Tre
     }
     return nodes;
   };
-  return walk(root, '', 0);
+  return walk(root, '', 0, true);
 }
 
 export interface FileListing {

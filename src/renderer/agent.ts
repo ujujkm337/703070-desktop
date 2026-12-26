@@ -31,6 +31,21 @@ export interface AgentRunResult {
   notice?: string;
 }
 
+export interface StreamPartial {
+  content: string;
+  reasoning: string;
+}
+
+/** Стрим оборвался после того, как модель уже начала отвечать: текст сохранён, можно продолжить. */
+export class StreamInterruptedError extends Error {
+  partial: StreamPartial;
+  constructor(partial: StreamPartial) {
+    super('Соединение оборвалось посреди ответа.');
+    this.name = 'StreamInterruptedError';
+    this.partial = partial;
+  }
+}
+
 function abortError(): Error {
   const e = new Error('Генерация остановлена пользователем');
   e.name = 'AbortError';
@@ -74,7 +89,17 @@ export async function runAgentLoop(
 
   for (let step = 0; step < maxSteps; step += 1) {
     if (deps.isAborted()) throw abortError();
-    const finalRaw = await deps.streamChat(messages, (d) => deps.onDelta?.(d));
+    let finalRaw: ChatFinalResult;
+    try {
+      finalRaw = await deps.streamChat(messages, (d) => deps.onDelta?.(d));
+    } catch (err) {
+      if (deps.isAborted()) throw abortError();
+      const partial = (err as { partial?: StreamPartial } | null)?.partial;
+      if (partial && (partial.content || partial.reasoning)) {
+        throw new StreamInterruptedError(partial);
+      }
+      throw err;
+    }
     if (deps.isAborted()) throw abortError();
     const cleaned = extractThink(finalRaw.content || '', finalRaw.reasoning || '');
     lastContent = cleaned.content;
