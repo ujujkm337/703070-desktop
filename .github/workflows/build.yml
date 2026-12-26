@@ -42,8 +42,9 @@ jobs:
           - artifact: linux-x64
             os: ubuntu-latest
             script: dist:linux
+          # arm64 собираем кроссом с x64: у electron-builder 24 нет arm64-бинарника fpm для .deb
           - artifact: linux-arm64
-            os: ubuntu-24.04-arm
+            os: ubuntu-latest
             script: dist:linux:arm64
     env:
       # Сборки неподписанные: не ищем сертификаты/нотаризацию в CI.
