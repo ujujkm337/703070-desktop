@@ -17,7 +17,7 @@ export { PRIMARY_BASE, FALLBACK_BASE, GITHUB_OWNER, GITHUB_REPO } from '../share
 import { FALLBACK_BASE, PRIMARY_BASE } from '../shared/api';
 
 export const CONNECT_TIMEOUT_MS = 8_000;
-export const HEADER_TIMEOUT_MS = 90_000; // шлюз при failover провайдеров может отвечать долго
+export const HEADER_TIMEOUT_MS = 75_000; // дедлайн до первого настоящего SSE-события; :ping его не сбрасывает
 export const IDLE_TIMEOUT_MS = 75_000;
 export const JSON_TIMEOUT_MS = 20_000;
 
@@ -28,6 +28,7 @@ export interface ApiClientOptions {
   preferredBase?: string | null;
   apiMode?: ApiMode;
   userAgent: string;
+  firstEventTimeoutMs?: number;
   onPreferredBase?: (base: string) => void;
 }
 
@@ -158,12 +159,15 @@ export class ApiClient {
   private apiMode: ApiMode;
   private readonly userAgent: string;
   private readonly onPreferredBase?: (base: string) => void;
+  private readonly firstEventTimeoutMs: number;
 
   constructor(opts: ApiClientOptions) {
     this.customBase = opts.customBase ? trimBase(opts.customBase) : null;
     this.preferredBase = opts.preferredBase ? trimBase(opts.preferredBase) : null;
     this.apiMode = opts.apiMode || 'auto';
     this.userAgent = opts.userAgent;
+    this.firstEventTimeoutMs =
+      opts.firstEventTimeoutMs && opts.firstEventTimeoutMs > 0 ? opts.firstEventTimeoutMs : HEADER_TIMEOUT_MS;
     this.onPreferredBase = opts.onPreferredBase;
   }
 
@@ -498,15 +502,16 @@ export class ApiClient {
       const state: StreamAccumulatorState = newStreamAccumulator();
       const parser = new SseParser();
       let settled = false;
-      let headerTimer: NodeJS.Timeout | null = setTimeout(() => {
-        req.destroy(networkTimeoutError(base, '/v1/chat/completions', HEADER_TIMEOUT_MS));
-      }, HEADER_TIMEOUT_MS);
+      const firstEventTimeoutMs = this.firstEventTimeoutMs;
+      let firstEventTimer: NodeJS.Timeout | null = setTimeout(() => {
+        req.destroy(networkTimeoutError(base, '/v1/chat/completions', firstEventTimeoutMs));
+      }, firstEventTimeoutMs);
       let idleTimer: NodeJS.Timeout | null = null;
 
       const clearTimers = () => {
-        if (headerTimer) clearTimeout(headerTimer);
+        if (firstEventTimer) clearTimeout(firstEventTimer);
         if (idleTimer) clearTimeout(idleTimer);
-        headerTimer = null;
+        firstEventTimer = null;
         idleTimer = null;
       };
       const fail = (err: unknown) => {
@@ -550,8 +555,8 @@ export class ApiClient {
           agent: false,
         },
         (res) => {
-          if (headerTimer) clearTimeout(headerTimer);
-          headerTimer = null;
+          // firstEventTimer по заголовкам НЕ сбрасываем: ждём первое настоящее
+          // SSE-событие. Заголовки и :ping-комментарии сами по себе — не ответ.
           const status = res.statusCode || 0;
           const contentType = String(res.headers['content-type'] || '');
           if (status < 200 || status >= 300) {
@@ -563,18 +568,33 @@ export class ApiClient {
             res.on('error', fail);
             return;
           }
-          armIdle();
           const isJson = contentType.includes('application/json') && !contentType.includes('text/event-stream');
+          if (isJson && firstEventTimer) {
+            // Нестриминговый JSON: дедлайн первого события не нужен, тело дочитает idle-таймер.
+            clearTimeout(firstEventTimer);
+            firstEventTimer = null;
+          }
+          armIdle();
           const jsonChunks: Buffer[] = [];
           const decoder = new TextDecoder();
           res.on('data', (chunk: Buffer) => {
-            armIdle();
             if (isJson) {
+              armIdle();
               jsonChunks.push(chunk);
               return;
             }
             const text = decoder.decode(chunk, { stream: true });
-            for (const event of parser.push(text)) {
+            const events = parser.push(text);
+            if (events.length > 0) {
+              // Настоящие события возобновляют таймауты; голые :ping — нет,
+              // иначе молчащий провайдер держал бы соединение вечно.
+              armIdle();
+              if (firstEventTimer) {
+                clearTimeout(firstEventTimer);
+                firstEventTimer = null;
+              }
+            }
+            for (const event of events) {
               markChunk();
               applyStreamChunk(state, event);
               try {

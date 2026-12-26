@@ -30,7 +30,7 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' = 'ok';
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' = 'ok';
 let chatAttempts = 0;
 
 beforeAll(async () => {
@@ -72,6 +72,19 @@ beforeAll(async () => {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'частичный ответ' } }] })}\n\n`);
           setTimeout(() => res.socket?.destroy(), 25);
+          return;
+        }
+        if (chatMode === 'pinghang') {
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': connected\n\n');
+          const ping = setInterval(() => {
+            try {
+              res.write(': ping\n\n');
+            } catch {
+              clearInterval(ping);
+            }
+          }, 30);
+          req.on('close', () => clearInterval(ping));
           return;
         }
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
@@ -201,6 +214,33 @@ describe('ApiClient против локального мока', () => {
       const partial = (caught as { partial?: { content: string } }).partial;
       expect(partial?.content).toContain('частичный');
       expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: одни лишь :ping без токенов — таймаут первого события и повтор', async () => {
+    chatMode = 'pinghang';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstEventTimeoutMs: 300,
+      });
+      const statuses: string[] = [];
+      const started = Date.now();
+      await expect(
+        client.chatStream({
+          messages: [{ role: 'user', content: 'hi' }],
+          onChunk: () => undefined,
+          onStatus: (m) => statuses.push(m),
+        }),
+      ).rejects.toThrow(/таймаут/i);
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(chatAttempts).toBe(2);
+      expect(statuses.some((s) => s.includes('Попытка 2'))).toBe(true);
     } finally {
       chatMode = 'ok';
       chatAttempts = 0;

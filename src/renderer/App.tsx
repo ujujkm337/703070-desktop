@@ -262,6 +262,7 @@ export default function App() {
   const [composerAttachments, setComposerAttachments] = useState<PickedAttachment[]>([]);
   const [streaming, setStreaming] = useState(false);
   const [streamNote, setStreamNote] = useState('');
+  const [waitSec, setWaitSec] = useState(0);
   const [preview, setPreview] = useState<ReadToolResult | null>(null);
 
   const [showLogin, setShowLogin] = useState(false);
@@ -574,6 +575,15 @@ export default function App() {
   useEffect(() => {
     if (commandConfirm) setDangerText('');
   }, [commandConfirm]);
+
+  useEffect(() => {
+    if (!streaming) {
+      setWaitSec(0);
+      return undefined;
+    }
+    const t = window.setInterval(() => setWaitSec((s) => s + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [streaming]);
 
   if (!desktop) {
     return (
@@ -1423,7 +1433,7 @@ export default function App() {
                       </div>
                     ) : streaming && msg.role === 'assistant' && msg.id === currentAssistantIdRef.current ? (
                       <div className="msg-content" style={{ color: 'var(--muted)' }}>
-                        {streamNote || 'Модель думает…'}
+                        {streamNote || (waitSec >= 3 ? `Модель думает… ${waitSec} с` : 'Модель думает…')}
                       </div>
                     ) : null}
                     {(msg.toolEvents || []).map((ev) => (
