@@ -1,0 +1,152 @@
+import * as http from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  ApiClient,
+  FALLBACK_BASE,
+  PRIMARY_BASE,
+  candidateBases,
+} from './net';
+
+describe('candidateBases', () => {
+  it('auto без сохранённого: primary затем fallback', () => {
+    expect(candidateBases({})).toEqual([PRIMARY_BASE, FALLBACK_BASE]);
+  });
+
+  it('auto с сохранённым fallback: fallback первым', () => {
+    expect(candidateBases({ preferredBase: FALLBACK_BASE })).toEqual([FALLBACK_BASE, PRIMARY_BASE]);
+  });
+
+  it('режим primary/fallback фиксирует порядок', () => {
+    expect(candidateBases({ apiMode: 'primary', preferredBase: FALLBACK_BASE })[0]).toBe(PRIMARY_BASE);
+    expect(candidateBases({ apiMode: 'fallback', preferredBase: PRIMARY_BASE })[0]).toBe(FALLBACK_BASE);
+  });
+
+  it('customBase (env/тесты) отключает fallback полностью', () => {
+    expect(candidateBases({ customBase: 'http://127.0.0.1:9/' })).toEqual(['http://127.0.0.1:9']);
+  });
+});
+
+let server: http.Server;
+let baseUrl = '';
+let lastChatBody: Record<string, unknown> | null = null;
+
+beforeAll(async () => {
+  server = http.createServer((req, res) => {
+    const url = req.url || '';
+    if (req.method === 'GET' && url === '/api/health') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && url === '/api/agent/device') {
+      let body = '';
+      req.on('data', (c) => (body += String(c)));
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            code: 'ABCD-EFGH',
+            user_code: 'ABCD-EFGH',
+            device_code: 'device-secret',
+            expires_in: 600,
+            interval: 2,
+          }),
+        );
+      });
+      return;
+    }
+    if (req.method === 'POST' && url === '/v1/chat/completions') {
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c as Buffer));
+      req.on('end', () => {
+        lastChatBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const events = [
+          { choices: [{ delta: { reasoning_content: 'plan ', content: '<think>inner ' } }] },
+          {
+            choices: [
+              {
+                delta: {
+                  content: '</think>answer',
+                  tool_calls: [
+                    { index: 0, id: 'call_9', function: { name: 'read_file', arguments: '{"pa' } },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            choices: [
+              {
+                delta: { tool_calls: [{ index: 0, function: { arguments: 'th":"a.txt"}' } }] },
+                finish_reason: 'tool_calls',
+              },
+            ],
+          },
+        ];
+        for (const ev of events) res.write(`data: ${JSON.stringify(ev)}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'nf' }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  baseUrl = `http://127.0.0.1:${port}`;
+});
+
+afterAll(async () => {
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+});
+
+describe('ApiClient против локального мока', () => {
+  it('health работает', async () => {
+    const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+    const health = await client.health();
+    expect(health.ok).toBe(true);
+    expect(health.base).toBe(baseUrl);
+  });
+
+  it('deviceStart собирает verification_url от выбранного хоста', async () => {
+    const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+    const start = await client.deviceStart('linux desktop 0.1.0');
+    expect(start.userCode).toBe('ABCD-EFGH');
+    expect(start.deviceCode).toBe('device-secret');
+    expect(start.verificationUrl).toBe(`${baseUrl}/agent?code=ABCD-EFGH`);
+  });
+
+  it('chatStream: stream=true, model auto, tools, сборка tool_calls из дельт', async () => {
+    const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+    const seen: unknown[] = [];
+    const final = await client.chatStream({
+      messages: [{ role: 'user', content: 'hi' }],
+      apiKey: 'sk-703070-test',
+      onChunk: (chunk) => seen.push(chunk),
+    });
+    expect(seen.length).toBe(3);
+    expect(final.content).toContain('answer');
+    expect(final.reasoning).toBe('plan ');
+    expect(final.finishReason).toBe('tool_calls');
+    expect(final.toolCalls).toHaveLength(1);
+    expect(final.toolCalls[0].function.name).toBe('read_file');
+    expect(JSON.parse(final.toolCalls[0].function.arguments)).toEqual({ path: 'a.txt' });
+
+    expect(lastChatBody).not.toBeNull();
+    expect(lastChatBody!.model).toBe('auto');
+    expect(lastChatBody!.stream).toBe(true);
+    const tools = lastChatBody!.tools as Record<string, unknown>[];
+    expect(Array.isArray(tools)).toBe(true);
+    expect(tools[0].type).toBe('function');
+    expect((tools[0].function as Record<string, unknown>).name).toBeTruthy();
+  });
+
+  it('мёртвый customBase — понятная ошибка без fallback на прод', async () => {
+    const client = new ApiClient({ customBase: 'http://127.0.0.1:1', userAgent: 'test/0' });
+    await expect(client.deviceStart('test')).rejects.toThrow(/127\.0\.0\.1:1/);
+  });
+});

@@ -1,0 +1,57 @@
+appId: xyz.703070.desktop
+productName: "703070"
+copyright: "Copyright © 2026 ujujkm337"
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist/**
+  - dist-electron/**
+  - package.json
+asar: true
+compression: normal
+publish:
+  provider: github
+  owner: ujujkm337
+  repo: 703070-desktop
+
+win:
+  icon: build/icon.png
+  # portable-таргет берёт имя отсюда; NSIS — из секции nsis ниже (приоритет у неё)
+  artifactName: 703070-desktop-windows-${arch}-portable.${ext}
+  target:
+    - target: nsis
+      arch: [x64]
+    - target: portable
+      arch: [x64]
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  shortcutName: "703070"
+  artifactName: 703070-desktop-windows-${arch}-setup.${ext}
+
+mac:
+  icon: build/icon.png
+  category: public.app-category.developer-tools
+  artifactName: 703070-desktop-macos-${arch}.${ext}
+  target:
+    - target: dmg
+      arch: [universal]
+    - target: zip
+      arch: [universal]
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  notarize: false
+
+linux:
+  icon: build/icon.png
+  category: Development
+  maintainer: ujujkm337
+  description: "703070 — десктопный ИИ-агент для программирования"
+  artifactName: 703070-desktop-linux-${arch}.${ext}
+  target:
+    - AppImage
+    - deb
+    - tar.gz

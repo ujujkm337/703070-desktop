@@ -1,0 +1,623 @@
+import * as http from 'node:http';
+import * as https from 'node:https';
+import { createReadStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  SseParser,
+  accumulatedToolCalls,
+  applyStreamChunk,
+  newStreamAccumulator,
+  type StreamAccumulatorState,
+} from '../shared/sse';
+import { HttpRequestError, explainNetworkError } from '../shared/errors';
+import type { ChatFinalResult, LlmMessage } from '../shared/types';
+import { TOOL_DEFINITIONS } from '../shared/tools';
+
+export { PRIMARY_BASE, FALLBACK_BASE, GITHUB_OWNER, GITHUB_REPO } from '../shared/api';
+import { FALLBACK_BASE, PRIMARY_BASE } from '../shared/api';
+
+export const CONNECT_TIMEOUT_MS = 8_000;
+export const HEADER_TIMEOUT_MS = 30_000;
+export const IDLE_TIMEOUT_MS = 75_000;
+export const JSON_TIMEOUT_MS = 20_000;
+
+export type ApiMode = 'auto' | 'primary' | 'fallback';
+
+export interface ApiClientOptions {
+  customBase?: string | null;
+  preferredBase?: string | null;
+  apiMode?: ApiMode;
+  userAgent: string;
+  onPreferredBase?: (base: string) => void;
+}
+
+export interface AbortLike {
+  aborted: boolean;
+  addEventListener: (type: 'abort', listener: () => void) => void;
+  removeEventListener: (type: 'abort', listener: () => void) => void;
+}
+
+function trimBase(base: string): string {
+  return base.replace(/\/+$/, '');
+}
+
+/** Порядок хостов: custom (env/тесты) > фиксация режима > сохранённый рабочий > запасной. */
+export function candidateBases(opts: {
+  customBase?: string | null;
+  preferredBase?: string | null;
+  apiMode?: ApiMode;
+}): string[] {
+  const custom = (opts.customBase || '').trim();
+  if (custom) return [trimBase(custom)];
+  const preferred = opts.preferredBase ? trimBase(opts.preferredBase) : '';
+  const both = [PRIMARY_BASE, FALLBACK_BASE];
+  let ordered: string[];
+  if (opts.apiMode === 'primary') ordered = both;
+  else if (opts.apiMode === 'fallback') ordered = [FALLBACK_BASE, PRIMARY_BASE];
+  else if (preferred === FALLBACK_BASE) ordered = [FALLBACK_BASE, PRIMARY_BASE];
+  else if (preferred === PRIMARY_BASE) ordered = both;
+  else if (preferred) ordered = [preferred, ...both.filter((b) => b !== preferred)];
+  else ordered = both;
+  return [...new Set(ordered)];
+}
+
+interface RawTextResult {
+  status: number;
+  headers: http.IncomingHttpHeaders;
+  text: string;
+}
+
+function networkTimeoutError(base: string, path: string, ms: number): Error {
+  const err = new Error(`timeout after ${ms}ms for ${base}${path}`) as Error & { code?: string };
+  err.code = 'ETIMEDOUT';
+  return err;
+}
+
+function rawRequestText(
+  absoluteUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  body: Buffer | null,
+  timeoutMs: number,
+): Promise<RawTextResult> {
+  return new Promise((resolve, reject) => {
+    let u: URL;
+    try {
+      u = new URL(absoluteUrl);
+    } catch {
+      reject(new Error(`invalid URL: ${absoluteUrl}`));
+      return;
+    }
+    const mod = u.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      {
+        protocol: u.protocol,
+        hostname: u.hostname,
+        port: u.port ? Number(u.port) : undefined,
+        path: `${u.pathname}${u.search}`,
+        method,
+        headers,
+        // HTTP/1.1 (Node https по умолчанию) + приоритет IPv4: на ряде
+        // мобильных/RU-маршрутов IPv6 и HTTP/2 подвисают до reset/timeout.
+        family: 4,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        res.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > 4 * 1024 * 1024) {
+            req.destroy(new Error('response too large'));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            headers: res.headers,
+            text: Buffer.concat(chunks).toString('utf8'),
+          });
+        });
+        res.on('error', reject);
+      },
+    );
+    req.setTimeout(timeoutMs, () => {
+      req.destroy(networkTimeoutError(u.origin, u.pathname, timeoutMs));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+export interface JsonCallResult<T = unknown> {
+  status: number;
+  data: T | null;
+  text: string;
+  base: string;
+}
+
+export interface DeviceStartInfo {
+  userCode: string;
+  deviceCode: string;
+  verificationUrl: string;
+  expiresIn: number;
+  interval: number;
+  base: string;
+}
+
+export class ApiClient {
+  private customBase: string | null;
+  private preferredBase: string | null;
+  private apiMode: ApiMode;
+  private readonly userAgent: string;
+  private readonly onPreferredBase?: (base: string) => void;
+
+  constructor(opts: ApiClientOptions) {
+    this.customBase = opts.customBase ? trimBase(opts.customBase) : null;
+    this.preferredBase = opts.preferredBase ? trimBase(opts.preferredBase) : null;
+    this.apiMode = opts.apiMode || 'auto';
+    this.userAgent = opts.userAgent;
+    this.onPreferredBase = opts.onPreferredBase;
+  }
+
+  setPreferredBase(base: string | null): void {
+    this.preferredBase = base ? trimBase(base) : null;
+  }
+
+  setApiMode(mode: ApiMode): void {
+    this.apiMode = mode;
+  }
+
+  get bases(): string[] {
+    return candidateBases({
+      customBase: this.customBase,
+      preferredBase: this.preferredBase,
+      apiMode: this.apiMode,
+    });
+  }
+
+  get currentBase(): string {
+    return this.bases[0];
+  }
+
+  private rememberBase(base: string): void {
+    if (this.customBase) return;
+    if (base !== this.preferredBase) {
+      this.preferredBase = base;
+      try {
+        this.onPreferredBase?.(base);
+      } catch {
+        // сохранение — best effort
+      }
+    }
+  }
+
+  private async requestJsonOnce<T = unknown>(
+    base: string,
+    method: string,
+    path: string,
+    opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
+  ): Promise<JsonCallResult<T>> {
+    const bodyBuf = opts.body !== undefined ? Buffer.from(JSON.stringify(opts.body), 'utf8') : null;
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'User-Agent': this.userAgent,
+    };
+    if (bodyBuf) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = String(bodyBuf.length);
+    }
+    if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+    const res = await rawRequestText(
+      `${trimBase(base)}${path}`,
+      method,
+      headers,
+      bodyBuf,
+      opts.timeoutMs || JSON_TIMEOUT_MS,
+    );
+    let data: T | null = null;
+    if (res.text) {
+      try {
+        data = JSON.parse(res.text) as T;
+      } catch {
+        data = null;
+      }
+    }
+    return { status: res.status, data, text: res.text, base };
+  }
+
+  /**
+   * JSON-запрос с fallback на соседний хост только при сетевых ошибках.
+   * HTTP-статусы возвращаются вызывающему (401/404 — не сетевая проблема).
+   */
+  async requestJson<T = unknown>(
+    method: string,
+    path: string,
+    opts: { token?: string; body?: unknown; timeoutMs?: number } = {},
+  ): Promise<JsonCallResult<T>> {
+    const bases = this.bases;
+    let lastErr: unknown = null;
+    for (const base of bases) {
+      try {
+        const res = await this.requestJsonOnce<T>(base, method, path, opts);
+        this.rememberBase(base);
+        return res;
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw new Error(
+      `Не удалось связаться с сервером (${bases.join(', ')}). ${explainNetworkError(lastErr)}`,
+    );
+  }
+
+  async health(): Promise<{ ok: boolean; base: string | null; tried: string[]; error?: string }> {
+    const tried: string[] = [];
+    let lastErr: unknown = null;
+    for (const base of this.bases) {
+      tried.push(base);
+      try {
+        const res = await this.requestJsonOnce(base, 'GET', '/api/health', {
+          timeoutMs: CONNECT_TIMEOUT_MS,
+        });
+        if (res.status === 200) {
+          this.rememberBase(base);
+          return { ok: true, base, tried };
+        }
+        lastErr = new HttpRequestError(res.status, res.text);
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    return {
+      ok: false,
+      base: null,
+      tried,
+      error: lastErr ? explainNetworkError(lastErr) : 'нет ответа от серверов',
+    };
+  }
+
+  async deviceStart(platform: string): Promise<DeviceStartInfo> {
+    const bases = this.bases;
+    let lastErr: unknown = null;
+    let lastHttp: HttpRequestError | null = null;
+    for (const base of bases) {
+      try {
+        const res = await this.requestJsonOnce<Record<string, unknown>>(
+          base,
+          'POST',
+          '/api/agent/device',
+          { body: { platform }, timeoutMs: CONNECT_TIMEOUT_MS },
+        );
+        if (res.status < 200 || res.status >= 300 || !res.data) {
+          lastHttp = new HttpRequestError(res.status, res.text);
+          continue;
+        }
+        const d = res.data;
+        const userCode = String(d.user_code || d.code || '');
+        const deviceCode = String(d.device_code || d.code || userCode);
+        if (!userCode || !deviceCode) {
+          lastHttp = new HttpRequestError(res.status, res.text || 'пустой ответ сервера');
+          continue;
+        }
+        this.rememberBase(base);
+        const origin = trimBase(base);
+        return {
+          userCode,
+          deviceCode,
+          verificationUrl: String(d.verification_url || `${origin}/agent?code=${encodeURIComponent(userCode)}`),
+          expiresIn: typeof d.expires_in === 'number' ? d.expires_in : 600,
+          interval: typeof d.interval === 'number' && d.interval >= 1 ? d.interval : 2,
+          base,
+        };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastHttp && !lastErr) throw lastHttp;
+    throw new Error(
+      `Не удалось запросить код входа (пробовал ${bases.join(', ')}). ${explainNetworkError(lastErr)}`,
+    );
+  }
+
+  async devicePoll(base: string, deviceCode: string): Promise<Record<string, unknown>> {
+    const res = await this.requestJsonOnce<Record<string, unknown>>(
+      base,
+      'POST',
+      `/api/agent/device/${encodeURIComponent(deviceCode)}/poll`,
+      { body: {}, timeoutMs: 15_000 },
+    );
+    if (!res.data) throw new HttpRequestError(res.status, res.text);
+    return res.data;
+  }
+
+  async getMe(token: string): Promise<JsonCallResult<Record<string, unknown>>> {
+    return this.requestJson('GET', '/api/agent/me', { token, timeoutMs: 15_000 });
+  }
+
+  /** Живой Worker на GET /api/agent/key создаёт ключ; поддерживаем и POST (desktop), и GET (совместимость). */
+  async getGatewayKey(token: string): Promise<string> {
+    const bases = this.bases;
+    let lastErr: unknown = null;
+    for (const base of bases) {
+      try {
+        let res = await this.requestJsonOnce<Record<string, unknown>>(base, 'POST', '/api/agent/key', {
+          token,
+          body: { name: '703070 desktop' },
+          timeoutMs: 15_000,
+        });
+        if (res.status === 404 || res.status === 405) {
+          res = await this.requestJsonOnce<Record<string, unknown>>(base, 'GET', '/api/agent/key', {
+            token,
+            timeoutMs: 15_000,
+          });
+        }
+        if (res.status >= 200 && res.status < 300 && res.data) {
+          const key = String(res.data.key || res.data.api_key || '');
+          if (key) {
+            this.rememberBase(base);
+            return key;
+          }
+          throw new Error('Сервер не вернул API-ключ в ответе.');
+        }
+        throw new HttpRequestError(res.status, res.text);
+      } catch (err) {
+        lastErr = err;
+        if (err instanceof HttpRequestError && err.status === 401) throw err;
+      }
+    }
+    if (lastErr instanceof HttpRequestError) throw lastErr;
+    throw new Error(`Не удалось получить API-ключ. ${explainNetworkError(lastErr)}`);
+  }
+
+  async logout(token: string): Promise<void> {
+    try {
+      await this.requestJson('POST', '/api/agent/logout', { token, body: {}, timeoutMs: 10_000 });
+    } catch {
+      // отзыв на сервере — best effort, локальные данные всё равно очистим
+    }
+  }
+
+  async desktopStateGet(token: string): Promise<JsonCallResult<Record<string, unknown>>> {
+    return this.requestJson('GET', '/api/desktop/state', { token, timeoutMs: 20_000 });
+  }
+
+  async desktopStatePut(
+    token: string,
+    state: unknown,
+  ): Promise<JsonCallResult<Record<string, unknown>>> {
+    return this.requestJson('PUT', '/api/desktop/state', { token, body: state, timeoutMs: 20_000 });
+  }
+
+  async fetchTextAbsolute(url: string, timeoutMs = 15_000): Promise<RawTextResult> {
+    return rawRequestText(url, 'GET', { Accept: '*/*', 'User-Agent': this.userAgent }, null, timeoutMs);
+  }
+
+  async fetchJsonAbsolute<T = unknown>(url: string, timeoutMs = 15_000): Promise<{ status: number; data: T | null; text: string }> {
+    const res = await this.fetchTextAbsolute(url, timeoutMs);
+    let data: T | null = null;
+    if (res.text) {
+      try {
+        data = JSON.parse(res.text) as T;
+      } catch {
+        data = null;
+      }
+    }
+    return { status: res.status, data, text: res.text };
+  }
+
+  /**
+   * Стриминговый чат: POST /v1/chat/completions, stream:true, SSE в onChunk.
+   * При сетевой ошибке до первого чанка пробует следующий хост.
+   */
+  async chatStream(args: {
+    messages: LlmMessage[];
+    apiKey?: string;
+    signal?: AbortLike;
+    onChunk: (chunk: unknown) => void;
+  }): Promise<ChatFinalResult> {
+    const bases = this.bases;
+    let lastErr: unknown = null;
+    for (const base of bases) {
+      let sawChunk = false;
+      try {
+        const final = await this.chatStreamOnce(base, args, () => {
+          sawChunk = true;
+        });
+        this.rememberBase(base);
+        return final;
+      } catch (err) {
+        lastErr = err;
+        if (args.signal?.aborted) throw err;
+        const retryableHttp =
+          err instanceof HttpRequestError && [404, 502, 503].includes(err.status);
+        if (sawChunk) throw err;
+        if (err instanceof HttpRequestError && !retryableHttp) throw err;
+        // иначе пробуем следующий хост
+      }
+    }
+    if (lastErr instanceof HttpRequestError) throw lastErr;
+    throw new Error(explainNetworkError(lastErr));
+  }
+
+  private chatStreamOnce(
+    base: string,
+    args: { messages: LlmMessage[]; apiKey?: string; signal?: AbortLike; onChunk: (chunk: unknown) => void },
+    markChunk: () => void,
+  ): Promise<ChatFinalResult> {
+    return new Promise((resolve, reject) => {
+      const url = new URL(`${trimBase(base)}/v1/chat/completions`);
+      const mod = url.protocol === 'https:' ? https : http;
+      const bodyBuf = Buffer.from(
+        JSON.stringify({
+          model: 'auto',
+          messages: args.messages,
+          stream: true,
+          tools: TOOL_DEFINITIONS,
+        }),
+        'utf8',
+      );
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'Content-Length': String(bodyBuf.length),
+        Accept: 'text/event-stream, application/json',
+        'User-Agent': this.userAgent,
+      };
+      if (args.apiKey) headers.Authorization = `Bearer ${args.apiKey}`;
+
+      const state: StreamAccumulatorState = newStreamAccumulator();
+      const parser = new SseParser();
+      let settled = false;
+      let headerTimer: NodeJS.Timeout | null = setTimeout(() => {
+        req.destroy(networkTimeoutError(base, '/v1/chat/completions', HEADER_TIMEOUT_MS));
+      }, HEADER_TIMEOUT_MS);
+      let idleTimer: NodeJS.Timeout | null = null;
+
+      const clearTimers = () => {
+        if (headerTimer) clearTimeout(headerTimer);
+        if (idleTimer) clearTimeout(idleTimer);
+        headerTimer = null;
+        idleTimer = null;
+      };
+      const fail = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        reject(err);
+      };
+      const armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          req.destroy(new Error('idle timeout: поток ответа заглох'));
+        }, IDLE_TIMEOUT_MS);
+      };
+
+      const req = mod.request(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname,
+          port: url.port ? Number(url.port) : undefined,
+          path: url.pathname,
+          method: 'POST',
+          headers,
+          family: 4,
+          agent: false,
+        },
+        (res) => {
+          if (headerTimer) clearTimeout(headerTimer);
+          headerTimer = null;
+          const status = res.statusCode || 0;
+          const contentType = String(res.headers['content-type'] || '');
+          if (status < 200 || status >= 300) {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => {
+              if (chunks.reduce((a, b) => a + b.length, 0) < 1024 * 1024) chunks.push(c);
+            });
+            res.on('end', () => fail(new HttpRequestError(status, Buffer.concat(chunks).toString('utf8'))));
+            res.on('error', fail);
+            return;
+          }
+          armIdle();
+          const isJson = contentType.includes('application/json') && !contentType.includes('text/event-stream');
+          const jsonChunks: Buffer[] = [];
+          const decoder = new TextDecoder();
+          res.on('data', (chunk: Buffer) => {
+            armIdle();
+            if (isJson) {
+              jsonChunks.push(chunk);
+              return;
+            }
+            const text = decoder.decode(chunk, { stream: true });
+            for (const event of parser.push(text)) {
+              markChunk();
+              applyStreamChunk(state, event);
+              try {
+                args.onChunk(event);
+              } catch {
+                // рендерер мог закрыться — стрим не ломаем
+              }
+            }
+          });
+          res.on('end', () => {
+            if (settled) return;
+            clearTimers();
+            try {
+              if (isJson) {
+                const text = Buffer.concat(jsonChunks).toString('utf8');
+                const parsed = JSON.parse(text) as unknown;
+                markChunk();
+                applyStreamChunk(state, parsed);
+                args.onChunk(parsed);
+              } else {
+                const tail = decoder.decode();
+                const events = [...parser.push(tail), ...parser.flush()];
+                for (const event of events) {
+                  applyStreamChunk(state, event);
+                  try {
+                    args.onChunk(event);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            } catch (err) {
+              fail(err);
+              return;
+            }
+            settled = true;
+            resolve({
+              content: state.content,
+              reasoning: state.reasoning,
+              toolCalls: accumulatedToolCalls(state),
+              finishReason: state.finishReason,
+            });
+          });
+          res.on('error', fail);
+        },
+      );
+
+      const onAbort = () => {
+        const err = new Error('Запрос отменён пользователем') as Error & { name: string };
+        err.name = 'AbortError';
+        req.destroy(err);
+      };
+      if (args.signal) {
+        if (args.signal.aborted) {
+          onAbort();
+        } else {
+          args.signal.addEventListener('abort', onAbort);
+        }
+      }
+      req.on('error', (err) => {
+        if (args.signal) {
+          try {
+            args.signal.removeEventListener('abort', onAbort);
+          } catch {
+            // ignore
+          }
+        }
+        fail(err);
+      });
+      req.write(bodyBuf);
+      req.end();
+    });
+  }
+}
+
+export function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha256');
+    const stream = createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk as Buffer));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+export function customBaseFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const v = (env.AGENT_API_URL || env.DESKTOP_API_URL || '').trim();
+  return v ? trimBase(v) : null;
+}

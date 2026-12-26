@@ -1,0 +1,68 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Typecheck, tests, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  build:
+    name: Build (${{ matrix.artifact }})
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact: windows-x64
+            os: windows-latest
+            script: dist:win
+          - artifact: macos-universal
+            os: macos-latest
+            script: dist:mac
+          - artifact: linux-x64
+            os: ubuntu-latest
+            script: dist:linux
+          - artifact: linux-arm64
+            os: ubuntu-24.04-arm
+            script: dist:linux:arm64
+    env:
+      # Сборки неподписанные: не ищем сертификаты/нотаризацию в CI.
+      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - name: Build distributives
+        run: npm run ${{ matrix.script }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 703070-desktop-${{ matrix.artifact }}
+          path: |
+            release/703070-desktop-*
+            !release/*.blockmap
+            !release/builder-debug.yml
+          if-no-files-found: error
+          retention-days: 14
