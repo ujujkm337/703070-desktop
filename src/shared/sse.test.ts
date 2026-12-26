@@ -97,3 +97,18 @@ describe('ThinkSplitter', () => {
     expect(tail.content).toBe('');
   });
 });
+
+describe('applyStreamChunk: error payload', () => {
+  it('error-объект в стриме записывается в state.error', () => {
+    const state = newStreamAccumulator();
+    applyStreamChunk(state, { error: { message: 'Не удалось получить ответ ни от одного провайдера (502)' } });
+    expect(state.error).toContain('502');
+  });
+
+  it('обычный чанк error не ставит', () => {
+    const state = newStreamAccumulator();
+    applyStreamChunk(state, { choices: [{ delta: { content: 'hi' } }] });
+    expect(state.error).toBeNull();
+    expect(state.content).toBe('hi');
+  });
+});

@@ -17,7 +17,9 @@ export { PRIMARY_BASE, FALLBACK_BASE, GITHUB_OWNER, GITHUB_REPO } from '../share
 import { FALLBACK_BASE, PRIMARY_BASE } from '../shared/api';
 
 export const CONNECT_TIMEOUT_MS = 8_000;
-export const HEADER_TIMEOUT_MS = 75_000; // дедлайн до первого настоящего SSE-события; :ping его не сбрасывает
+export const FIRST_TOKEN_TIMEOUT_MS = 180_000; // дедлайн первого настоящего события при живом канале (:ping течёт, токенов нет)
+export const LIVENESS_TIMEOUT_MS = 45_000; // ни байта вообще — соединение мертво
+export const HEADER_TIMEOUT_MS = FIRST_TOKEN_TIMEOUT_MS; // совместимость со старым именем
 export const IDLE_TIMEOUT_MS = 75_000;
 export const JSON_TIMEOUT_MS = 20_000;
 
@@ -28,7 +30,8 @@ export interface ApiClientOptions {
   preferredBase?: string | null;
   apiMode?: ApiMode;
   userAgent: string;
-  firstEventTimeoutMs?: number;
+  firstTokenTimeoutMs?: number;
+  livenessTimeoutMs?: number;
   onPreferredBase?: (base: string) => void;
 }
 
@@ -159,15 +162,18 @@ export class ApiClient {
   private apiMode: ApiMode;
   private readonly userAgent: string;
   private readonly onPreferredBase?: (base: string) => void;
-  private readonly firstEventTimeoutMs: number;
+  private readonly firstTokenTimeoutMs: number;
+  private readonly livenessTimeoutMs: number;
 
   constructor(opts: ApiClientOptions) {
     this.customBase = opts.customBase ? trimBase(opts.customBase) : null;
     this.preferredBase = opts.preferredBase ? trimBase(opts.preferredBase) : null;
     this.apiMode = opts.apiMode || 'auto';
     this.userAgent = opts.userAgent;
-    this.firstEventTimeoutMs =
-      opts.firstEventTimeoutMs && opts.firstEventTimeoutMs > 0 ? opts.firstEventTimeoutMs : HEADER_TIMEOUT_MS;
+    this.firstTokenTimeoutMs =
+      opts.firstTokenTimeoutMs && opts.firstTokenTimeoutMs > 0 ? opts.firstTokenTimeoutMs : FIRST_TOKEN_TIMEOUT_MS;
+    this.livenessTimeoutMs =
+      opts.livenessTimeoutMs && opts.livenessTimeoutMs > 0 ? opts.livenessTimeoutMs : LIVENESS_TIMEOUT_MS;
     this.onPreferredBase = opts.onPreferredBase;
   }
 
@@ -502,16 +508,26 @@ export class ApiClient {
       const state: StreamAccumulatorState = newStreamAccumulator();
       const parser = new SseParser();
       let settled = false;
-      const firstEventTimeoutMs = this.firstEventTimeoutMs;
-      let firstEventTimer: NodeJS.Timeout | null = setTimeout(() => {
-        req.destroy(networkTimeoutError(base, '/v1/chat/completions', firstEventTimeoutMs));
-      }, firstEventTimeoutMs);
+      const firstTokenTimeoutMs = this.firstTokenTimeoutMs;
+      let firstTokenTimer: NodeJS.Timeout | null = setTimeout(() => {
+        req.destroy(networkTimeoutError(base, '/v1/chat/completions', firstTokenTimeoutMs));
+      }, firstTokenTimeoutMs);
+      let livenessTimer: NodeJS.Timeout | null = null;
+      const armLiveness = () => {
+        if (livenessTimer) clearTimeout(livenessTimer);
+        livenessTimer = setTimeout(() => {
+          req.destroy(networkTimeoutError(base, '/v1/chat/completions', this.livenessTimeoutMs));
+        }, this.livenessTimeoutMs);
+      };
+      armLiveness();
       let idleTimer: NodeJS.Timeout | null = null;
 
       const clearTimers = () => {
-        if (firstEventTimer) clearTimeout(firstEventTimer);
+        if (firstTokenTimer) clearTimeout(firstTokenTimer);
+        if (livenessTimer) clearTimeout(livenessTimer);
         if (idleTimer) clearTimeout(idleTimer);
-        firstEventTimer = null;
+        firstTokenTimer = null;
+        livenessTimer = null;
         idleTimer = null;
       };
       const fail = (err: unknown) => {
@@ -555,8 +571,9 @@ export class ApiClient {
           agent: false,
         },
         (res) => {
-          // firstEventTimer по заголовкам НЕ сбрасываем: ждём первое настоящее
-          // SSE-событие. Заголовки и :ping-комментарии сами по себе — не ответ.
+          // firstTokenTimer по заголовкам НЕ сбрасываем: ждём первое настоящее
+          // SSE-событие. Заголовки и :ping-комментарии сами по себе — не ответ;
+          // живучесть канала стережёт liveness-таймер (сбрасывается от любого байта).
           const status = res.statusCode || 0;
           const contentType = String(res.headers['content-type'] || '');
           if (status < 200 || status >= 300) {
@@ -569,15 +586,16 @@ export class ApiClient {
             return;
           }
           const isJson = contentType.includes('application/json') && !contentType.includes('text/event-stream');
-          if (isJson && firstEventTimer) {
-            // Нестриминговый JSON: дедлайн первого события не нужен, тело дочитает idle-таймер.
-            clearTimeout(firstEventTimer);
-            firstEventTimer = null;
+          if (isJson && firstTokenTimer) {
+            // Нестриминговый JSON: дедлайн первого токена не нужен, тело дочитает idle-таймер.
+            clearTimeout(firstTokenTimer);
+            firstTokenTimer = null;
           }
           armIdle();
           const jsonChunks: Buffer[] = [];
           const decoder = new TextDecoder();
           res.on('data', (chunk: Buffer) => {
+            armLiveness();
             if (isJson) {
               armIdle();
               jsonChunks.push(chunk);
@@ -586,12 +604,13 @@ export class ApiClient {
             const text = decoder.decode(chunk, { stream: true });
             const events = parser.push(text);
             if (events.length > 0) {
-              // Настоящие события возобновляют таймауты; голые :ping — нет,
-              // иначе молчащий провайдер держал бы соединение вечно.
+              // Настоящие события возобновляют idle-таймер и снимают дедлайн
+              // первого токена; голые :ping этого не делают (иначе молчащий
+              // провайдер держал бы соединение вечно), но сбрасывают liveness.
               armIdle();
-              if (firstEventTimer) {
-                clearTimeout(firstEventTimer);
-                firstEventTimer = null;
+              if (firstTokenTimer) {
+                clearTimeout(firstTokenTimer);
+                firstTokenTimer = null;
               }
             }
             for (const event of events) {
@@ -628,6 +647,10 @@ export class ApiClient {
               }
             } catch (err) {
               fail(err);
+              return;
+            }
+            if (state.error) {
+              fail(new Error(state.error));
               return;
             }
             settled = true;

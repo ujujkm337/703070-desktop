@@ -58,10 +58,11 @@ export interface StreamAccumulatorState {
   toolCalls: Map<number, { id: string; name: string; arguments: string }>;
   finishReason: string | null;
   usage: unknown;
+  error: string | null;
 }
 
 export function newStreamAccumulator(): StreamAccumulatorState {
-  return { content: '', reasoning: '', toolCalls: new Map(), finishReason: null, usage: null };
+  return { content: '', reasoning: '', toolCalls: new Map(), finishReason: null, usage: null, error: null };
 }
 
 function textFromContent(content: unknown): string {
@@ -92,6 +93,15 @@ export function applyStreamChunk(
   let deltaReasoning = '';
   if (!chunk || typeof chunk !== 'object') return { deltaContent, deltaReasoning };
   const root = chunk as Record<string, unknown>;
+  const errObj = root.error;
+  if (!state.error) {
+    if (errObj && typeof errObj === 'object') {
+      const msg = (errObj as Record<string, unknown>).message;
+      if (typeof msg === 'string' && msg) state.error = msg;
+    } else if (typeof errObj === 'string' && errObj) {
+      state.error = errObj;
+    }
+  }
   if (root.usage && typeof root.usage === 'object') state.usage = root.usage;
   const choices = Array.isArray(root.choices) ? (root.choices as Record<string, unknown>[]) : [];
   for (const choice of choices) {
