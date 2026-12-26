@@ -30,7 +30,7 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' = 'ok';
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' = 'ok';
 let chatAttempts = 0;
 
 beforeAll(async () => {
@@ -76,6 +76,30 @@ beforeAll(async () => {
         }
         if (chatMode === 'silent') {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          return;
+        }
+        if (chatMode === 'pingstall' || chatMode === 'emptyevents') {
+          // Контент пошёл, затем поток живёт (пингы / пустые события), но
+          // нового контента нет — сторож прогресса должен оборвать.
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': connected\n\n');
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'начало ответа' } }] })}\n\n`);
+          const keep = setInterval(() => {
+            try {
+              if (chatMode === 'pingstall') res.write(': ping\n\n');
+              else res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: null }] })}\n\n`);
+            } catch {
+              clearInterval(keep);
+            }
+          }, 25);
+          req.on('close', () => clearInterval(keep));
+          return;
+        }
+        if (chatMode === 'truncated') {
+          // Контент и чистый EOF без finish_reason и без [DONE].
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'начало ответа' } }] })}\n\n`);
+          res.end();
           return;
         }
         if (chatMode === 'pinghang') {
@@ -275,5 +299,100 @@ describe('ApiClient против локального мока', () => {
       chatMode = 'ok';
       chatAttempts = 0;
     }
+  });
+
+  it('chatStream: пинги сыплются, а контент встал — сторож прогресса обрывает с partial', async () => {
+    chatMode = 'pingstall';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstTokenTimeoutMs: 5000,
+        livenessTimeoutMs: 60000,
+        idleTimeoutMs: 300,
+      });
+      let caught: unknown = null;
+      const started = Date.now();
+      try {
+        await client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined });
+      } catch (err) {
+        caught = err;
+      }
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(caught).not.toBeNull();
+      const partial = (caught as { partial?: { content: string } }).partial;
+      expect(partial?.content).toContain('начало ответа');
+      // sawChunk=true -> без повторов
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: пустые события без контента не греют сторож прогресса', async () => {
+    chatMode = 'emptyevents';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstTokenTimeoutMs: 5000,
+        livenessTimeoutMs: 60000,
+        idleTimeoutMs: 300,
+      });
+      let caught: unknown = null;
+      const started = Date.now();
+      try {
+        await client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined });
+      } catch (err) {
+        caught = err;
+      }
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(caught).not.toBeNull();
+      const partial = (caught as { partial?: { content: string } }).partial;
+      expect(partial?.content).toContain('начало ответа');
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: чистый EOF без финала — ошибка обрыва с partial, не «готовый» ответ', async () => {
+    chatMode = 'truncated';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      let caught: unknown = null;
+      try {
+        await client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).not.toBeNull();
+      expect(String((caught as Error).message)).toMatch(/оборвался/i);
+      const partial = (caught as { partial?: { content: string } }).partial;
+      expect(partial?.content).toContain('начало ответа');
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: синхронный сбой создания запроса не роняет процесс (TDZ-регрессия)', async () => {
+    const client = new ApiClient({
+      customBase: baseUrl,
+      userAgent: undefined as unknown as string,
+      firstTokenTimeoutMs: 300,
+      livenessTimeoutMs: 300,
+    });
+    await expect(
+      client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined }),
+    ).rejects.toBeTruthy();
+    // ждём, чтобы выстрелили бы любые недоснятые таймеры — процесс должен жить
+    await new Promise((r) => setTimeout(r, 700));
   });
 });

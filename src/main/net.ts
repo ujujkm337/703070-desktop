@@ -20,7 +20,7 @@ export const CONNECT_TIMEOUT_MS = 8_000;
 export const FIRST_TOKEN_TIMEOUT_MS = 180_000; // дедлайн первого настоящего события при живом канале (:ping течёт, токенов нет)
 export const LIVENESS_TIMEOUT_MS = 45_000; // ни байта вообще — соединение мертво
 export const HEADER_TIMEOUT_MS = FIRST_TOKEN_TIMEOUT_MS; // совместимость со старым именем
-export const IDLE_TIMEOUT_MS = 75_000;
+export const IDLE_TIMEOUT_MS = 40_000; // пауза без нового контента/response после первого прогресса
 export const JSON_TIMEOUT_MS = 20_000;
 
 export type ApiMode = 'auto' | 'primary' | 'fallback';
@@ -32,6 +32,7 @@ export interface ApiClientOptions {
   userAgent: string;
   firstTokenTimeoutMs?: number;
   livenessTimeoutMs?: number;
+  idleTimeoutMs?: number;
   onPreferredBase?: (base: string) => void;
 }
 
@@ -164,6 +165,7 @@ export class ApiClient {
   private readonly onPreferredBase?: (base: string) => void;
   private readonly firstTokenTimeoutMs: number;
   private readonly livenessTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
 
   constructor(opts: ApiClientOptions) {
     this.customBase = opts.customBase ? trimBase(opts.customBase) : null;
@@ -174,6 +176,8 @@ export class ApiClient {
       opts.firstTokenTimeoutMs && opts.firstTokenTimeoutMs > 0 ? opts.firstTokenTimeoutMs : FIRST_TOKEN_TIMEOUT_MS;
     this.livenessTimeoutMs =
       opts.livenessTimeoutMs && opts.livenessTimeoutMs > 0 ? opts.livenessTimeoutMs : LIVENESS_TIMEOUT_MS;
+    this.idleTimeoutMs =
+      opts.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : IDLE_TIMEOUT_MS;
     this.onPreferredBase = opts.onPreferredBase;
   }
 
@@ -508,15 +512,32 @@ export class ApiClient {
       const state: StreamAccumulatorState = newStreamAccumulator();
       const parser = new SseParser();
       let settled = false;
+      // req объявляем заранее: таймеры вооружены до создания запроса и не
+      // должны ссылаться на неинициализированную const (TDZ-крэш процесса).
+      let req: import('node:http').ClientRequest | null = null;
+      let sawDone = false;
+      let doneScanTail = '';
+      let progressLen = 0;
+      const measureProgress = () =>
+        state.content.length +
+        state.reasoning.length +
+        [...state.toolCalls.values()].reduce((acc, tc) => acc + tc.arguments.length, 0);
+      const noteProgress = () => {
+        const len = measureProgress();
+        if (len > progressLen) {
+          progressLen = len;
+          armIdle();
+        }
+      };
       const firstTokenTimeoutMs = this.firstTokenTimeoutMs;
       let firstTokenTimer: NodeJS.Timeout | null = setTimeout(() => {
-        req.destroy(networkTimeoutError(base, '/v1/chat/completions', firstTokenTimeoutMs));
+        req?.destroy(networkTimeoutError(base, '/v1/chat/completions', firstTokenTimeoutMs));
       }, firstTokenTimeoutMs);
       let livenessTimer: NodeJS.Timeout | null = null;
       const armLiveness = () => {
         if (livenessTimer) clearTimeout(livenessTimer);
         livenessTimer = setTimeout(() => {
-          req.destroy(networkTimeoutError(base, '/v1/chat/completions', this.livenessTimeoutMs));
+          req?.destroy(networkTimeoutError(base, '/v1/chat/completions', this.livenessTimeoutMs));
         }, this.livenessTimeoutMs);
       };
       armLiveness();
@@ -555,11 +576,12 @@ export class ApiClient {
       const armIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          req.destroy(new Error('idle timeout: поток ответа заглох'));
-        }, IDLE_TIMEOUT_MS);
+          req?.destroy(new Error('idle timeout: поток ответа заглох'));
+        }, this.idleTimeoutMs);
       };
 
-      const req = mod.request(
+      try {
+        req = mod.request(
         {
           protocol: url.protocol,
           hostname: url.hostname,
@@ -591,7 +613,6 @@ export class ApiClient {
             clearTimeout(firstTokenTimer);
             firstTokenTimer = null;
           }
-          armIdle();
           const jsonChunks: Buffer[] = [];
           const decoder = new TextDecoder();
           res.on('data', (chunk: Buffer) => {
@@ -602,12 +623,18 @@ export class ApiClient {
               return;
             }
             const text = decoder.decode(chunk, { stream: true });
+            // [DONE] парсер событий не отдаёт — помечаем маркер конца по сырью
+            // (с хвостом на случай разреза между чанками).
+            const scanText = doneScanTail + text;
+            if (scanText.includes('[DONE]')) sawDone = true;
+            doneScanTail = scanText.slice(-8);
             const events = parser.push(text);
             if (events.length > 0) {
-              // Настоящие события возобновляют idle-таймер и снимают дедлайн
-              // первого токена; голые :ping этого не делают (иначе молчащий
-              // провайдер держал бы соединение вечно), но сбрасывают liveness.
-              armIdle();
+              // Первое настоящее событие снимает дедлайн первого токена.
+              // Idle же продлевает только реальный прогресс (новый текст /
+              // reasoning / аргументы тулзов): пустые keepalive-события и
+              // :ping соединения не греют — иначе зависший провайдер держал
+              // бы нас вечно.
               if (firstTokenTimer) {
                 clearTimeout(firstTokenTimer);
                 firstTokenTimer = null;
@@ -616,6 +643,8 @@ export class ApiClient {
             for (const event of events) {
               markChunk();
               applyStreamChunk(state, event);
+              noteProgress();
+              if (state.finishReason) armIdle();
               try {
                 args.onChunk(event);
               } catch {
@@ -653,6 +682,11 @@ export class ApiClient {
               fail(new Error(state.error));
               return;
             }
+            if (!isJson && !state.finishReason && !sawDone) {
+              // Чистый EOF без финала: ответ обрезан посреди — не выдаём за готовый.
+              fail(new Error('Ответ оборвался: поток закрыт без финального события. Текст до обрыва сохранён — можно продолжить.'));
+              return;
+            }
             settled = true;
             resolve({
               content: state.content,
@@ -663,7 +697,13 @@ export class ApiClient {
           });
           res.on('error', fail);
         },
-      );
+        );
+      } catch (err) {
+        // Создание запроса упало синхронно (битые заголовки и т.п.) — честно
+        // реджектимся и снимаем вооружённые таймеры, а не падаем процессом.
+        fail(err);
+        return;
+      }
 
       const onAbort = () => {
         const err = new Error('Запрос отменён пользователем') as Error & { name: string };
