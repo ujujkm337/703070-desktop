@@ -518,6 +518,7 @@ export class ApiClient {
       let sawDone = false;
       let doneScanTail = '';
       let progressLen = 0;
+      let firstEventSeen = false;
       const measureProgress = () =>
         state.content.length +
         state.reasoning.length +
@@ -629,21 +630,31 @@ export class ApiClient {
             if (scanText.includes('[DONE]')) sawDone = true;
             doneScanTail = scanText.slice(-8);
             const events = parser.push(text);
-            if (events.length > 0) {
-              // Первое настоящее событие снимает дедлайн первого токена.
-              // Idle же продлевает только реальный прогресс (новый текст /
-              // reasoning / аргументы тулзов): пустые keepalive-события и
-              // :ping соединения не греют — иначе зависший провайдер держал
-              // бы нас вечно.
-              if (firstTokenTimer) {
-                clearTimeout(firstTokenTimer);
-                firstTokenTimer = null;
-              }
+            if (events.length > 0 && !firstEventSeen) {
+              firstEventSeen = true;
+              // Провайдер взялся за ответ (первое событие), но контента ещё нет:
+              // вооружаем сторож прогресса — реальный текст должен пойти в
+              // пределах idle-окна. Дедлайн первого токена здесь НЕ снимаем:
+              // его снимает только первый реальный прогресс (ниже). Раньше
+              // любой первый чанк (хоть пустой role-only) снимал дедлайн, а
+              // сторож прогресса ещё не был вооружён — провайдер молчал,
+              // шлюз слал :ping, liveness грелся, и стрим висел вечно.
+              armIdle();
             }
             for (const event of events) {
-              markChunk();
+              const beforeProgress = progressLen;
               applyStreamChunk(state, event);
               noteProgress();
+              if (progressLen > beforeProgress) {
+                // Прогресс есть: это настоящий чанк для ретрай-логики, и он
+                // снимает дедлайн первого токена. Пустые события чанком не
+                // считаются: после них повтор на другом хосте ещё уместен.
+                markChunk();
+                if (firstTokenTimer) {
+                  clearTimeout(firstTokenTimer);
+                  firstTokenTimer = null;
+                }
+              }
               if (state.finishReason) armIdle();
               try {
                 args.onChunk(event);

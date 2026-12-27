@@ -30,7 +30,7 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' = 'ok';
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' = 'ok';
 let chatAttempts = 0;
 
 beforeAll(async () => {
@@ -100,6 +100,24 @@ beforeAll(async () => {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'начало ответа' } }] })}\n\n`);
           res.end();
+          return;
+        }
+        if (chatMode === 'roleping') {
+          // Провайдер прислал пустой role-чанк и замолчал; канал живёт пингами.
+          // Раньше: первый чанк снимал дедлайн первого токена, сторож
+          // прогресса не был вооружён — вечный СТРИМИНГ. Теперь: сторож
+          // прогресса вооружён с первого события и обрывает молчание.
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': connected\n\n');
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+          const ping = setInterval(() => {
+            try {
+              res.write(': ping\n\n');
+            } catch {
+              clearInterval(ping);
+            }
+          }, 25);
+          req.on('close', () => clearInterval(ping));
           return;
         }
         if (chatMode === 'pinghang') {
@@ -376,6 +394,30 @@ describe('ApiClient против локального мока', () => {
       const partial = (caught as { partial?: { content: string } }).partial;
       expect(partial?.content).toContain('начало ответа');
       expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: пустой первый чанк и тишина дальше — сторож прогресса обрывает, идёт повтор', async () => {
+    chatMode = 'roleping';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstTokenTimeoutMs: 60000,
+        livenessTimeoutMs: 60000,
+        idleTimeoutMs: 300,
+      });
+      const started = Date.now();
+      await expect(
+        client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined }),
+      ).rejects.toBeTruthy();
+      expect(Date.now() - started).toBeLessThan(5000);
+      // прогресса не было — повтор на следующем круге уместен
+      expect(chatAttempts).toBe(2);
     } finally {
       chatMode = 'ok';
       chatAttempts = 0;

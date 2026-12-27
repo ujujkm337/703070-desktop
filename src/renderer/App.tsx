@@ -975,9 +975,20 @@ export default function App() {
     // хвосту в финале отрезаем базу, чтобы не задвоить текст (append-режим).
     let appendedContent = '';
     let appendedReasoning = '';
+    let lastDeltaAt = Date.now();
+    const stallTimer = setInterval(() => {
+      if (abortRef.current) return;
+      const idleSec = Math.floor((Date.now() - lastDeltaAt) / 1000);
+      if (idleSec >= 10) {
+        setStreamNote(
+          `Нет новых данных ${idleSec} с — если модель замолчала, ответ будет продолжен автоматически…`,
+        );
+      }
+    }, 1000);
     try {
       const result = await runAgentLoop(llmMessages, {
         onDelta: (d) => {
+          lastDeltaAt = Date.now();
           if (d.content || d.reasoning) setStreamNote('');
           appendedContent += d.content;
           appendedReasoning += d.reasoning;
@@ -1050,6 +1061,7 @@ export default function App() {
                 'Продолжи ответ ровно с места обрыва: без повторов уже написанного и без упоминания обрыва.',
             },
           ];
+          clearInterval(stallTimer);
           await runGeneration(chatId, assistantMsgId, contMessages, {
             appendToExisting: true,
             autoResumes: resumesLeft - 1,
@@ -1072,6 +1084,7 @@ export default function App() {
         updateAssistant((m) => ({ ...m, error: toUserErrorMessage(err) }));
       }
     } finally {
+      clearInterval(stallTimer);
       setStreaming(false);
       setStreamNote('');
       currentAssistantIdRef.current = null;
