@@ -102,6 +102,28 @@ describe('runAgentLoop', () => {
     expect(String(result.messages[2].content)).toContain('Невалидные аргументы');
   });
 
+  it('текст раундов с tool_calls не теряется в финальном content', async () => {
+    let step = 0;
+    const deps: AgentDeps = {
+      isAborted: () => false,
+      streamChat: async () => {
+        step += 1;
+        if (step === 1) {
+          return {
+            content: 'Сначала посмотрю файлы.',
+            reasoning: '',
+            toolCalls: [call('list_files', {})],
+            finishReason: 'tool_calls',
+          };
+        }
+        return { content: 'Вот итог.', reasoning: '', toolCalls: [], finishReason: 'stop' };
+      },
+      executeTool: async () => '{}',
+    };
+    const result = await runAgentLoop([{ role: 'user', content: 'сделай' }], deps);
+    expect(result.content).toBe('Сначала посмотрю файлы.Вот итог.');
+  });
+
   it('аборт между шагами бросает AbortError', async () => {
     let aborted = false;
     const deps: AgentDeps = {

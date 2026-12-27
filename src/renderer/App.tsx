@@ -964,17 +964,23 @@ export default function App() {
     chatId: string,
     assistantMsgId: string,
     llmMessages: LlmMessage[],
-    opts: { appendToExisting?: boolean } = {},
+    opts: { appendToExisting?: boolean; autoResumes?: number } = {},
   ): Promise<void> {
     abortRef.current = false;
     projectDirtyRef.current = false;
     currentAssistantIdRef.current = assistantMsgId;
     setStreaming(true);
     setStreamNote('');
+    // Что именно этот запуск дописал в сообщение живыми дельтами — по этому
+    // хвосту в финале отрезаем базу, чтобы не задвоить текст (append-режим).
+    let appendedContent = '';
+    let appendedReasoning = '';
     try {
       const result = await runAgentLoop(llmMessages, {
         onDelta: (d) => {
           if (d.content || d.reasoning) setStreamNote('');
+          appendedContent += d.content;
+          appendedReasoning += d.reasoning;
           updateAssistant((m) => ({
             ...m,
             content: m.content + d.content,
@@ -987,9 +993,22 @@ export default function App() {
         isAborted: () => abortRef.current,
       });
       updateAssistant((m) => {
-        let content = opts.appendToExisting
-          ? m.content + (result.content || '')
-          : result.content || m.content;
+        let content: string;
+        let reasoning: string | undefined;
+        if (opts.appendToExisting) {
+          // База = текущее сообщение без хвоста этого запуска (дельты уже в нём).
+          const base = appendedContent && m.content.endsWith(appendedContent)
+            ? m.content.slice(0, m.content.length - appendedContent.length)
+            : m.content;
+          content = base + (result.content || appendedContent);
+          const rBase = appendedReasoning && (m.reasoning || '').endsWith(appendedReasoning)
+            ? (m.reasoning || '').slice(0, (m.reasoning || '').length - appendedReasoning.length)
+            : m.reasoning || '';
+          reasoning = rBase + (result.reasoning || appendedReasoning);
+        } else {
+          content = result.content || m.content;
+          reasoning = result.reasoning || m.reasoning;
+        }
         if (result.notice) content += `\n\n${result.notice}`;
         if (!content.trim() && (m.toolEvents?.length || 0) > 0) {
           content = 'Готово — см. карточки инструментов выше.';
@@ -997,9 +1016,7 @@ export default function App() {
         return {
           ...m,
           content,
-          reasoning: opts.appendToExisting
-            ? (m.reasoning || '') + (result.reasoning || '')
-            : result.reasoning || m.reasoning,
+          reasoning,
           error: undefined,
           interrupted: undefined,
           stopped: undefined,
@@ -1010,6 +1027,35 @@ export default function App() {
       if (aborted) {
         updateAssistant((m) => ({ ...m, stopped: true, error: undefined, interrupted: undefined }));
       } else if (err instanceof StreamInterruptedError) {
+        const partialText = err.partial.content || '';
+        const resumesLeft = opts.autoResumes ?? 2;
+        if (partialText.trim() && resumesLeft > 0 && !abortRef.current) {
+          // Обрыв посреди ответа (соединение/провайдер) — не останавливаемся:
+          // фиксируем уже полученный текст и сразу продолжаем генерацию с него
+          // в тот же бабл. Повторяем до двух раз; дальше — ручная кнопка.
+          updateAssistant((m) => ({
+            ...m,
+            content: m.content || err.partial.content,
+            reasoning: m.reasoning || err.partial.reasoning,
+            interrupted: undefined,
+            error: undefined,
+          }));
+          setStreamNote('Соединение оборвалось — автоматически продолжаю ответ…');
+          const contMessages: LlmMessage[] = [
+            ...llmMessages,
+            { role: 'assistant', content: partialText },
+            {
+              role: 'user',
+              content:
+                'Продолжи ответ ровно с места обрыва: без повторов уже написанного и без упоминания обрыва.',
+            },
+          ];
+          await runGeneration(chatId, assistantMsgId, contMessages, {
+            appendToExisting: true,
+            autoResumes: resumesLeft - 1,
+          });
+          return;
+        }
         updateAssistant((m) => ({
           ...m,
           content: m.content || err.partial.content,
@@ -1017,7 +1063,11 @@ export default function App() {
           interrupted: true,
           error: undefined,
         }));
-        showToast('Соединение оборвалось посреди ответа. Текст до обрыва сохранён — кнопка «Продолжить ответ» под сообщением.');
+        showToast(
+          opts.autoResumes === 0
+            ? 'Соединение оборвалось даже после автоматических продолжений. Текст до обрыва сохранён — кнопка «Продолжить ответ» под сообщением.'
+            : 'Соединение оборвалось посреди ответа. Текст до обрыва сохранён — кнопка «Продолжить ответ» под сообщением.',
+        );
       } else {
         updateAssistant((m) => ({ ...m, error: toUserErrorMessage(err) }));
       }

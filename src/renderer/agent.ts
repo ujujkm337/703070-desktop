@@ -84,8 +84,10 @@ export async function runAgentLoop(
 ): Promise<AgentRunResult> {
   const maxSteps = opts.maxSteps && opts.maxSteps > 0 ? opts.maxSteps : 12;
   const messages: LlmMessage[] = [...initialMessages];
-  let lastContent = '';
-  let lastReasoning = '';
+  // Текст всех раундов копится целиком: живой рендер в UI тоже аппендится по
+  // раундам, и финал не должен терять сказанное текстом до tool_calls.
+  let allContent = '';
+  let allReasoning = '';
 
   for (let step = 0; step < maxSteps; step += 1) {
     if (deps.isAborted()) throw abortError();
@@ -102,8 +104,8 @@ export async function runAgentLoop(
     }
     if (deps.isAborted()) throw abortError();
     const cleaned = extractThink(finalRaw.content || '', finalRaw.reasoning || '');
-    lastContent = cleaned.content;
-    lastReasoning = cleaned.reasoning;
+    allContent += cleaned.content;
+    allReasoning += cleaned.reasoning;
 
     const toolCalls = finalRaw.toolCalls || [];
     const assistant: LlmMessage = {
@@ -115,7 +117,7 @@ export async function runAgentLoop(
     messages.push(assistant);
 
     if (toolCalls.length === 0) {
-      return { messages, content: cleaned.content, reasoning: cleaned.reasoning, steps: step + 1 };
+      return { messages, content: allContent, reasoning: allReasoning, steps: step + 1 };
     }
 
     for (const call of toolCalls) {
@@ -155,8 +157,8 @@ export async function runAgentLoop(
 
   return {
     messages,
-    content: lastContent,
-    reasoning: lastReasoning,
+    content: allContent,
+    reasoning: allReasoning,
     steps: maxSteps,
     notice: `Достигнут лимит шагов агента (${maxSteps}). Продолжи следующим сообщением — контекст уже собран.`,
   };
