@@ -24,6 +24,7 @@ export const IDLE_TIMEOUT_MS = 40_000; // пауза без нового кон�
 export const JSON_TIMEOUT_MS = 20_000;
 export const STALL_COMPLETE_MS = 20_000; // тишина после прогресса: завершаем частичный ответ, а не висим
 export const NO_PROGRESS_BUDGET_MS = 60_000; // общий бюджет повторов chatStream без единого прогресса
+export const MAX_STREAM_MS = 180_000; // жёсткий потолок одного стрима
 
 export type ApiMode = 'auto' | 'primary' | 'fallback';
 
@@ -551,6 +552,8 @@ export class ApiClient {
       let sawDone = false;
       let doneScanTail = '';
       let progressLen = 0;
+      let lastProgressAt = 0;
+      let hardTimer: NodeJS.Timeout | null = null;
       let firstEventSeen = false;
       const measureProgress = () =>
         state.content.length +
@@ -561,6 +564,7 @@ export class ApiClient {
         if (len > progressLen) {
           if (progressLen === 0) this.debug('stream: первый прогресс');
           progressLen = len;
+          lastProgressAt = Date.now();
           armIdle();
           armStall();
         }
@@ -585,10 +589,12 @@ export class ApiClient {
         if (livenessTimer) clearTimeout(livenessTimer);
         if (idleTimer) clearTimeout(idleTimer);
         if (stallTimer) clearTimeout(stallTimer);
+        if (hardTimer) clearTimeout(hardTimer);
         firstTokenTimer = null;
         livenessTimer = null;
         idleTimer = null;
         stallTimer = null;
+        hardTimer = null;
       };
       const fail = (err: unknown) => {
         if (settled) return;
@@ -666,6 +672,19 @@ export class ApiClient {
           req?.destroy(new Error('idle timeout: поток ответа заглох'));
         }, this.idleTimeoutMs);
       };
+
+      // Absolute stream ceiling: even if a broken provider/proxy sends
+      // keepalive pings forever and some timer path is missed, finish the
+      // partial answer instead of keeping the UI in "СТРИМИНГ…" indefinitely.
+      hardTimer = setTimeout(() => {
+        if (settled) return;
+        if (progressLen > 0) {
+          this.debug(`stream hard-limit ${MAX_STREAM_MS}ms after progress ${progressLen}, finalizing`);
+          finishFromStream('stall');
+        } else {
+          req?.destroy(networkTimeoutError(base, '/v1/chat/completions', MAX_STREAM_MS));
+        }
+      }, MAX_STREAM_MS);
 
       try {
         req = mod.request(
@@ -757,6 +776,20 @@ export class ApiClient {
               // ожидание конца тела показывало вечный «СТРИМИНГ…» при готовом
               // ответе на экране.
               finishFromStream();
+              return;
+            }
+            // Guard against lost/stale stall timers: if real progress had
+            // already happened and only :ping/empty bytes keep arriving, finalize
+            // the partial answer once the stall window elapsed. Checked AFTER
+            // processing this chunk, so a late real token is never discarded.
+            if (
+              !settled &&
+              progressLen > 0 &&
+              lastProgressAt > 0 &&
+              Date.now() - lastProgressAt >= this.stallCompleteMs
+            ) {
+              this.debug(`stream stall-guard: тишина ${Date.now() - lastProgressAt}ms после прогресса ${progressLen}, финализирую частично`);
+              finishFromStream('stall');
               return;
             }
           });

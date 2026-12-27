@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import RichText from './markdown';
-import { LiveAccumulator, StreamInterruptedError, runAgentLoop } from './agent';
+import { LiveAccumulator, StreamInterruptedError, runAgentLoop, type StreamPartial } from './agent';
 import { unifiedDiff } from '../shared/diff';
 import { toUserErrorMessage } from '../shared/errors';
 import { assessCommand, truncateChars } from '../shared/tools';
@@ -817,6 +817,38 @@ export default function App() {
     const streamId = makeId('stream');
     currentStreamIdRef.current = streamId;
     const acc = new LiveAccumulator();
+    // Renderer-side watchdog: even if the main process / IPC / provider hangs
+    // without emitting anything, the UI must leave "СТРИМИНГ…" and offer
+    // "Продолжить ответ" with whatever text already arrived.
+    // Ждём первый токен не дольше, чем main-процесс (180 с): до прогресса
+    // молчание — это ещё не зависший поток, а медленный провайдер. После
+    // первого прогресса тишина >25 с означает зависание (основной сторож в
+    // main срабатывает на 20 с; этот — страховка от зависшего IPC/процесса).
+    const FIRST_WATCHDOG_MS = 190_000;
+    const STREAM_IDLE_WATCHDOG_MS = 25_000;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+    let sawProgress = false;
+    let armIdle: () => void = () => {};
+    const watchdogPromise = new Promise<never>((_, reject) => {
+      armIdle = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          const err = new Error('Поток не отвечает — принудительно завершаю частичный ответ.') as Error & {
+            name: string;
+            partial?: { content: string; reasoning: string };
+          };
+          err.name = 'StreamWatchdogError';
+          err.partial = { content: acc.content, reasoning: acc.reasoning };
+          try {
+            if (currentStreamIdRef.current === streamId) void desktop?.chatCancel(streamId);
+          } catch {
+            // ignore
+          }
+          reject(err);
+        }, sawProgress ? STREAM_IDLE_WATCHDOG_MS : FIRST_WATCHDOG_MS);
+      };
+      armIdle();
+    });
     const off = desktop!.onChatEvent((ev) => {
       if (ev.streamId !== streamId) return;
       if (ev.type === 'status') {
@@ -825,10 +857,20 @@ export default function App() {
       }
       if (ev.type !== 'chunk') return;
       const delta = acc.applyChunk(ev.payload);
+      let hasToolCalls = false;
+      try {
+        hasToolCalls = JSON.stringify(ev.payload).includes('"tool_calls"');
+      } catch {
+        hasToolCalls = false;
+      }
+      if (delta.content || delta.reasoning || hasToolCalls) {
+        sawProgress = true;
+        armIdle();
+      }
       if (delta.content || delta.reasoning) onDelta(delta);
     });
     try {
-      const finalRaw = await desktop!.chatStart(streamId, messages);
+      const finalRaw = await Promise.race([desktop!.chatStart(streamId, messages), watchdogPromise]);
       return acc.finish(finalRaw);
     } catch (err) {
       // Текст до обрыва живёт в аккумуляторе рендерера — пробрасываем его наверх,
@@ -840,6 +882,7 @@ export default function App() {
       }
       throw err;
     } finally {
+      if (idleTimer) clearTimeout(idleTimer);
       off();
       if (currentStreamIdRef.current === streamId) currentStreamIdRef.current = null;
     }
@@ -1040,8 +1083,13 @@ export default function App() {
       const aborted = abortRef.current || (err instanceof Error && err.name === 'AbortError');
       if (aborted) {
         updateAssistant((m) => ({ ...m, stopped: true, error: undefined, interrupted: undefined }));
-      } else if (err instanceof StreamInterruptedError) {
-        const partialText = err.partial.content || '';
+      } else if (
+        err instanceof StreamInterruptedError ||
+        (err instanceof Error && err.name === 'StreamWatchdogError')
+      ) {
+        const errPartial = (err as { partial?: StreamPartial }).partial;
+        const partialText = errPartial?.content || '';
+        const partialReasoning = errPartial?.reasoning || '';
         const resumesLeft = opts.autoResumes ?? 2;
         if (partialText.trim() && resumesLeft > 0 && !abortRef.current) {
           // Обрыв посреди ответа (соединение/провайдер) — не останавливаемся:
@@ -1049,8 +1097,8 @@ export default function App() {
           // в тот же бабл. Повторяем до двух раз; дальше — ручная кнопка.
           updateAssistant((m) => ({
             ...m,
-            content: m.content || err.partial.content,
-            reasoning: m.reasoning || err.partial.reasoning,
+            content: m.content || partialText,
+            reasoning: m.reasoning || partialReasoning,
             interrupted: undefined,
             error: undefined,
           }));
@@ -1073,8 +1121,8 @@ export default function App() {
         }
         updateAssistant((m) => ({
           ...m,
-          content: m.content || err.partial.content,
-          reasoning: m.reasoning || err.partial.reasoning,
+          content: m.content || partialText,
+          reasoning: m.reasoning || partialReasoning,
           interrupted: true,
           error: undefined,
         }));
