@@ -574,6 +574,39 @@ export class ApiClient {
         }
         reject(err);
       };
+      const finishFromStream = () => {
+        if (settled) return;
+        // Хвост парсера: последнее событие могло задержаться без \\n\\n.
+        try {
+          for (const ev of parser.flush()) {
+            applyStreamChunk(state, ev);
+            try {
+              args.onChunk(ev);
+            } catch {
+              // ignore
+            }
+          }
+        } catch {
+          // ignore
+        }
+        if (state.error) {
+          fail(new Error(state.error));
+          return;
+        }
+        settled = true;
+        clearTimers();
+        try {
+          req?.destroy();
+        } catch {
+          // ignore
+        }
+        resolve({
+          content: state.content,
+          reasoning: state.reasoning,
+          toolCalls: accumulatedToolCalls(state),
+          finishReason: state.finishReason,
+        });
+      };
       const armIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
@@ -661,6 +694,15 @@ export class ApiClient {
               } catch {
                 // рендерер мог закрыться — стрим не ломаем
               }
+            }
+            if (!settled && (state.finishReason || sawDone)) {
+              // Провайдер объявил завершение (finish+[DONE]) — финализируем
+              // сразу, не дожидаясь EOF: часть шлюзов/провайдеров держит сокет
+              // открытым после [DONE] (или тело просто не закрывается), и
+              // ожидание конца тела показывало вечный «СТРИМИНГ…» при готовом
+              // ответе на экране.
+              finishFromStream();
+              return;
             }
           });
           res.on('end', () => {

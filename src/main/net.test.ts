@@ -30,7 +30,7 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' = 'ok';
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' | 'holdopen' = 'ok';
 let chatAttempts = 0;
 
 beforeAll(async () => {
@@ -100,6 +100,25 @@ beforeAll(async () => {
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'начало ответа' } }] })}\n\n`);
           res.end();
+          return;
+        }
+        if (chatMode === 'holdopen') {
+          // Полный ответ + finish + [DONE], но сокет НЕ закрывается: шлются
+          // только :ping. Клиент обязан финализироваться по [DONE], а не
+          // висеть в «СТРИМИНГ…» до сторожей.
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(': connected\n\n');
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'готовый ответ' }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          const ping = setInterval(() => {
+            try {
+              res.write(': ping\n\n');
+            } catch {
+              clearInterval(ping);
+            }
+          }, 25);
+          req.on('close', () => clearInterval(ping));
           return;
         }
         if (chatMode === 'roleping') {
@@ -418,6 +437,26 @@ describe('ApiClient против локального мока', () => {
       expect(Date.now() - started).toBeLessThan(5000);
       // прогресса не было — повтор на следующем круге уместен
       expect(chatAttempts).toBe(2);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: [DONE] пришёл, но сокет открыт — финализация сразу, без ожидания EOF', async () => {
+    chatMode = 'holdopen';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      const started = Date.now();
+      const final = await client.chatStream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => undefined,
+      });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(final.content).toContain('готовый ответ');
+      expect(final.finishReason).toBe('stop');
+      expect(chatAttempts).toBe(1);
     } finally {
       chatMode = 'ok';
       chatAttempts = 0;
