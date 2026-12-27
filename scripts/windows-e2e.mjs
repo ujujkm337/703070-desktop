@@ -4,6 +4,8 @@
 // сообщения и ГАСНУНИЕ стриминга после [DONE] без закрытия сокета — тот самый
 // сценарий «СТРИМИНГ… навсегда».
 // Запуск: node scripts/windows-e2e.mjs   (нужен playwright-core, в CI ставится --no-save)
+// ВАЖНО: никаких page.evaluate/waitForFunction — CSP приложения (script-src 'self')
+// запрещает eval в главном мире. Только locator-API (изолированный utility-world).
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { writeFileSync } from 'node:fs';
@@ -59,11 +61,7 @@ try {
   await loginBtn.click();
   log('clicked Начать вход, жду approved…');
   // Модалка закрывается при loggedIn (showLogin && !loggedIn).
-  await page.waitForFunction(
-    () => !document.querySelector('.modal-card'),
-    undefined,
-    { timeout: 40000 },
-  );
+  await page.locator('.modal-card').waitFor({ state: 'detached', timeout: 40000 });
   log('logged in (modal gone)');
 
   // 2) Отправляем сообщение.
@@ -75,17 +73,19 @@ try {
 
   // 3) Ответ пришёл И стрим погас И кнопка снова «Отправить» (не «Стоп»).
   const t0 = Date.now();
-  await page.waitForFunction(
-    () => {
-      const text = document.body.innerText || '';
-      const streaming = !!document.querySelector('.streaming-ind');
-      const hasStop = [...document.querySelectorAll('button')].some((b) => (b.textContent || '').trim() === 'Стоп');
-      return text.includes('Всё завершается по [DONE]') && !streaming && !hasStop;
-    },
-    undefined,
-    { timeout: 20000 },
-  );
-  const elapsed = Date.now() - t0;
+  let elapsed = -1;
+  while (Date.now() - t0 < 25000) {
+    const hasAnswer = (await page.getByText('Всё завершается по [DONE]').count()) > 0;
+    const streamingCount = await page.locator('.streaming-ind').count();
+    const stopCount = await page.getByRole('button', { name: 'Стоп' }).count();
+    log(`poll t=${Date.now() - t0}ms answer=${hasAnswer} streaming=${streamingCount} stop=${stopCount}`);
+    if (hasAnswer && streamingCount === 0 && stopCount === 0) {
+      elapsed = Date.now() - t0;
+      break;
+    }
+    await page.waitForTimeout(500);
+  }
+  if (elapsed < 0) throw new Error('стрим не завершился за 25с при открытом сокете (holdopen)');
   log(`stream finished in ${elapsed}ms (mode=${MODE})`);
   if (!mockOut.includes('MOCK_CHAT')) throw new Error('мок не получил ни одного chat-запроса');
   await page.screenshot({ path: 'e2e-final.png' });
@@ -99,7 +99,7 @@ try {
       const page = electronApp.windows()[0];
       if (page) {
         await page.screenshot({ path: 'e2e-failure.png' }).catch(() => undefined);
-        const text = await page.evaluate(() => (document.body && document.body.innerText || '').slice(0, 4000)).catch(() => '');
+        const text = await page.locator('body').innerText().then((x) => x.slice(0, 4000)).catch(() => '');
         writeFileSync('e2e-failure.txt', text);
       }
     }
