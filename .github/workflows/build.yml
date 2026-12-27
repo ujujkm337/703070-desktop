@@ -40,7 +40,7 @@ jobs:
       - name: playwright-core для Electron-драйвера (не в зависимостях приложения)
         run: npm install --no-save playwright-core@1.48.2
       - run: npm run build
-      - name: E2E на настоящей Windows: логин, сообщение, стрим гаснет по [DONE] при открытом сокете
+      - name: "E2E на настоящей Windows: логин, сообщение, стрим гаснет по [DONE] при открытом сокете"
         run: node scripts/windows-e2e.mjs
         env:
           MOCK_MODE: holdopen
