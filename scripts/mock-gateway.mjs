@@ -57,6 +57,16 @@ const server = http.createServer((req, res) => {
       chatCount += 1;
       console.log(`MOCK_CHAT count=${chatCount} mode=${MODE}`);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      if (MODE === 'stall') {
+        // Контент пошёл — и тишина навсегда: ни finish, ни [DONE], ни EOF,
+        // только :ping. Клиент обязан сам завершить частичный ответ (stall).
+        res.write(': connected\n\n');
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Ответ обрывается на середине, дальше тишина' }, finish_reason: null }] })}\n\n`);
+        const ping = setInterval(() => { try { res.write(': ping\n\n'); } catch { clearInterval(ping); } }, 200);
+        req.on('close', () => clearInterval(ping));
+        return;
+      }
       res.write(': connected\n\n');
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
       res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Здарова! Готов к работе по Windows-тесту. ' }, finish_reason: null }] })}\n\n`);

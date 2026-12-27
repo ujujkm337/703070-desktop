@@ -981,7 +981,7 @@ export default function App() {
       const idleSec = Math.floor((Date.now() - lastDeltaAt) / 1000);
       if (idleSec >= 10) {
         setStreamNote(
-          `Нет новых данных ${idleSec} с — если модель замолчала, ответ будет продолжен автоматически…`,
+          `Нет новых данных ${idleSec} с — поток замер: ответ скоро завершится по полученному тексту…`,
         );
       }
     }, 1000);
@@ -1029,10 +1029,13 @@ export default function App() {
           content,
           reasoning,
           error: undefined,
-          interrupted: undefined,
+          interrupted: result.incomplete ? true : undefined,
           stopped: undefined,
         };
       });
+      if (result.incomplete) {
+        showToast('Поток замер посреди ответа — он завершён по уже полученному тексту. Кнопка «Продолжить ответ» допишет остаток.');
+      }
     } catch (err) {
       const aborted = abortRef.current || (err instanceof Error && err.name === 'AbortError');
       if (aborted) {
@@ -1498,6 +1501,9 @@ export default function App() {
                       <div className="msg-content" style={{ color: 'var(--muted)' }}>
                         {streamNote || (waitSec >= 3 ? `Модель думает… ${waitSec} с` : 'Модель думает…')}
                       </div>
+                    ) : null}
+                    {streaming && msg.role === 'assistant' && msg.id === currentAssistantIdRef.current && streamNote ? (
+                      <div className="msg-notice mono" style={{ marginTop: 6, fontSize: 12 }}>{streamNote}</div>
                     ) : null}
                     {(msg.toolEvents || []).map((ev) => (
                       <div key={ev.id} className="tool-card">

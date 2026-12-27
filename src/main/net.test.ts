@@ -30,7 +30,7 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' | 'holdopen' = 'ok';
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' | 'holdopen' | 'hang' = 'ok';
 let chatAttempts = 0;
 
 beforeAll(async () => {
@@ -66,6 +66,11 @@ beforeAll(async () => {
         chatAttempts += 1;
         if (chatMode === 'flaky' && chatAttempts === 1) {
           req.socket.destroy();
+          return;
+        }
+        if (chatMode === 'hang') {
+          // Сервер принял запрос и молчит вечно (даже без заголовков):
+          // мёртвый маршрут глазами клиента.
           return;
         }
         if (chatMode === 'partial') {
@@ -456,6 +461,59 @@ describe('ApiClient против локального мока', () => {
       expect(Date.now() - started).toBeLessThan(5000);
       expect(final.content).toContain('готовый ответ');
       expect(final.finishReason).toBe('stop');
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: контент пошёл и поток замер (только :ping) — stall-complete завершает частично, без ошибки', async () => {
+    chatMode = 'pingstall';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstTokenTimeoutMs: 5000,
+        livenessTimeoutMs: 60000,
+        idleTimeoutMs: 60000,
+        stallCompleteMs: 400,
+      });
+      const started = Date.now();
+      const final = await client.chatStream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => undefined,
+      });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(final.content).toContain('начало ответа');
+      expect(final.finishReason).toBe('stall');
+      expect(chatAttempts).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: мёртвый маршрут до заголовков — бюджет без прогресса останавливает повторы', async () => {
+    chatMode = 'hang';
+    chatAttempts = 0;
+    try {
+      const client = new ApiClient({
+        customBase: baseUrl,
+        userAgent: 'test/0',
+        firstTokenTimeoutMs: 60000,
+        livenessTimeoutMs: 300,
+        idleTimeoutMs: 60000,
+        stallCompleteMs: 400,
+        noProgressBudgetMs: 450,
+      });
+      const started = Date.now();
+      await expect(
+        client.chatStream({ messages: [{ role: 'user', content: 'hi' }], onChunk: () => undefined }),
+      ).rejects.toThrow();
+      expect(Date.now() - started).toBeLessThan(8000);
+      // Вторая попытка даже не стартует: бюджет исчерпан за первую.
       expect(chatAttempts).toBe(1);
     } finally {
       chatMode = 'ok';

@@ -57,7 +57,26 @@ function persistPreferredBase(base: string | null): void {
   saveLocalSettings(settings);
 }
 
+function streamDebug(line: string): void {
+  try {
+    const dir = app.getPath('userData');
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, 'stream-debug.log');
+    fs.appendFileSync(file, `[${new Date().toISOString()}] ${line}\n`, 'utf8');
+    try {
+      if (fs.statSync(file).size > 512 * 1024) {
+        fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(-256 * 1024), 'utf8');
+      }
+    } catch {
+      // ignore
+    }
+  } catch {
+    // ignore
+  }
+}
+
 const apiClient = new ApiClient({
+  onDebug: (line) => streamDebug(line),
   customBase: customBaseFromEnv(),
   preferredBase: loadLocalSettings().preferredBase,
   userAgent: userAgent(),

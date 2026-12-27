@@ -22,6 +22,8 @@ export const LIVENESS_TIMEOUT_MS = 45_000; // ни байта вообще — �
 export const HEADER_TIMEOUT_MS = FIRST_TOKEN_TIMEOUT_MS; // совместимость со старым именем
 export const IDLE_TIMEOUT_MS = 40_000; // пауза без нового контента/response после первого прогресса
 export const JSON_TIMEOUT_MS = 20_000;
+export const STALL_COMPLETE_MS = 20_000; // тишина после прогресса: завершаем частичный ответ, а не висим
+export const NO_PROGRESS_BUDGET_MS = 60_000; // общий бюджет повторов chatStream без единого прогресса
 
 export type ApiMode = 'auto' | 'primary' | 'fallback';
 
@@ -33,6 +35,9 @@ export interface ApiClientOptions {
   firstTokenTimeoutMs?: number;
   livenessTimeoutMs?: number;
   idleTimeoutMs?: number;
+  stallCompleteMs?: number;
+  noProgressBudgetMs?: number;
+  onDebug?: (line: string) => void;
   onPreferredBase?: (base: string) => void;
 }
 
@@ -166,6 +171,9 @@ export class ApiClient {
   private readonly firstTokenTimeoutMs: number;
   private readonly livenessTimeoutMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly stallCompleteMs: number;
+  private readonly noProgressBudgetMs: number;
+  private readonly onDebug?: (line: string) => void;
 
   constructor(opts: ApiClientOptions) {
     this.customBase = opts.customBase ? trimBase(opts.customBase) : null;
@@ -178,7 +186,20 @@ export class ApiClient {
       opts.livenessTimeoutMs && opts.livenessTimeoutMs > 0 ? opts.livenessTimeoutMs : LIVENESS_TIMEOUT_MS;
     this.idleTimeoutMs =
       opts.idleTimeoutMs && opts.idleTimeoutMs > 0 ? opts.idleTimeoutMs : IDLE_TIMEOUT_MS;
+    this.stallCompleteMs =
+      opts.stallCompleteMs && opts.stallCompleteMs > 0 ? opts.stallCompleteMs : STALL_COMPLETE_MS;
+    this.noProgressBudgetMs =
+      opts.noProgressBudgetMs && opts.noProgressBudgetMs > 0 ? opts.noProgressBudgetMs : NO_PROGRESS_BUDGET_MS;
+    this.onDebug = opts.onDebug;
     this.onPreferredBase = opts.onPreferredBase;
+  }
+
+  private debug(line: string): void {
+    try {
+      this.onDebug?.(line);
+    } catch {
+      // ignore
+    }
   }
 
   setPreferredBase(base: string | null): void {
@@ -442,9 +463,19 @@ export class ApiClient {
     let lastErr: unknown = null;
     let attempt = 0;
     const totalAttempts = bases.length * 2;
-    for (let round = 0; round < 2; round += 1) {
+    const callStartedAt = Date.now();
+    let callProgress = false;
+    let stopAll = false;
+    for (let round = 0; round < 2 && !stopAll; round += 1) {
       for (const base of bases) {
         attempt += 1;
+        if (attempt > 1 && !callProgress && Date.now() - callStartedAt > this.noProgressBudgetMs) {
+          // Маршрут мёртв до первого прогресса уже дольше бюджета: дальше
+          // только минуты ожидания по кругу — честно сдаёмся с последней ошибкой.
+          this.debug(`chatStream: бюджет без прогресса исчерпан (${this.noProgressBudgetMs}ms), стоп после ${attempt - 1} попыток`);
+          stopAll = true;
+          break;
+        }
         let sawChunk = false;
         try {
           if (attempt > 1) {
@@ -456,8 +487,10 @@ export class ApiClient {
             }
             args.onStatus?.(`Попытка ${attempt}/${totalAttempts}: ${host}…`);
           }
+          this.debug(`chatStream: попытка ${attempt}/${totalAttempts} -> ${base}`);
           const final = await this.chatStreamOnce(base, args, () => {
             sawChunk = true;
+            callProgress = true;
           });
           this.rememberBase(base);
           return final;
@@ -468,7 +501,7 @@ export class ApiClient {
           const retryableHttp =
             err instanceof HttpRequestError && [404, 502, 503].includes(err.status);
           if (err instanceof HttpRequestError && !retryableHttp) throw err;
-          if (attempt < totalAttempts) await sleep(1200);
+          if (attempt < totalAttempts) await sleep(400);
           // иначе пробуем следующий хост / следующий круг
         }
       }
@@ -526,8 +559,10 @@ export class ApiClient {
       const noteProgress = () => {
         const len = measureProgress();
         if (len > progressLen) {
+          if (progressLen === 0) this.debug('stream: первый прогресс');
           progressLen = len;
           armIdle();
+          armStall();
         }
       };
       const firstTokenTimeoutMs = this.firstTokenTimeoutMs;
@@ -543,18 +578,22 @@ export class ApiClient {
       };
       armLiveness();
       let idleTimer: NodeJS.Timeout | null = null;
+      let stallTimer: NodeJS.Timeout | null = null;
 
       const clearTimers = () => {
         if (firstTokenTimer) clearTimeout(firstTokenTimer);
         if (livenessTimer) clearTimeout(livenessTimer);
         if (idleTimer) clearTimeout(idleTimer);
+        if (stallTimer) clearTimeout(stallTimer);
         firstTokenTimer = null;
         livenessTimer = null;
         idleTimer = null;
+        stallTimer = null;
       };
       const fail = (err: unknown) => {
         if (settled) return;
         settled = true;
+        this.debug(`stream fail: ${err instanceof Error ? err.message : String(err)}`);
         clearTimers();
         // Сохраняем уже полученный текст на ошибке: вызывающий сможет показать
         // его пользователю и предложить продолжить, а не терять ответ целиком.
@@ -574,7 +613,7 @@ export class ApiClient {
         }
         reject(err);
       };
-      const finishFromStream = () => {
+      const finishFromStream = (finishOverride: string | null = null) => {
         if (settled) return;
         // Хвост парсера: последнее событие могло задержаться без \\n\\n.
         try {
@@ -604,8 +643,22 @@ export class ApiClient {
           content: state.content,
           reasoning: state.reasoning,
           toolCalls: accumulatedToolCalls(state),
-          finishReason: state.finishReason,
+          finishReason: state.finishReason || finishOverride,
         });
+      };
+      const armStall = () => {
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (settled) return;
+          if (progressLen > 0) {
+            // Прогресс был, но поток замер: ни финала, ни EOF (замёрзший
+            // маршрут/провайдер). Не висим до idle-ошибки и автопродолжений
+            // минутами — завершаем частичный ответ; UI пометит его
+            // прерванным и предложит «Продолжить ответ».
+            this.debug(`stream stall-complete: тишина ${this.stallCompleteMs}ms после прогресса ${progressLen}, финализирую частично`);
+            finishFromStream('stall');
+          }
+        }, this.stallCompleteMs);
       };
       const armIdle = () => {
         if (idleTimer) clearTimeout(idleTimer);
@@ -632,6 +685,7 @@ export class ApiClient {
           // живучесть канала стережёт liveness-таймер (сбрасывается от любого байта).
           const status = res.statusCode || 0;
           const contentType = String(res.headers['content-type'] || '');
+          this.debug(`stream: заголовки ${status} ${contentType} от ${base}`);
           if (status < 200 || status >= 300) {
             const chunks: Buffer[] = [];
             res.on('data', (c: Buffer) => {
@@ -696,6 +750,7 @@ export class ApiClient {
               }
             }
             if (!settled && (state.finishReason || sawDone)) {
+              this.debug(`stream: терминал (finish=${state.finishReason || '-'} done=${sawDone}) — финализация без EOF`);
               // Провайдер объявил завершение (finish+[DONE]) — финализируем
               // сразу, не дожидаясь EOF: часть шлюзов/провайдеров держит сокет
               // открытым после [DONE] (или тело просто не закрывается), и

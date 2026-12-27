@@ -29,6 +29,8 @@ export interface AgentRunResult {
   reasoning: string;
   steps: number;
   notice?: string;
+  /** Поток замер посреди ответа и был завершён по частичному тексту (finishReason 'stall'). */
+  incomplete?: boolean;
 }
 
 export interface StreamPartial {
@@ -106,6 +108,12 @@ export async function runAgentLoop(
     const cleaned = extractThink(finalRaw.content || '', finalRaw.reasoning || '');
     allContent += cleaned.content;
     allReasoning += cleaned.reasoning;
+
+    if (finalRaw.finishReason === 'stall') {
+      // Частичные tool_calls в таком финале не исполняем (аргументы могут
+      // быть недостримлены): отдаём текст как есть, UI предложит продолжить.
+      return { messages, content: allContent, reasoning: allReasoning, steps: step + 1, incomplete: true };
+    }
 
     const toolCalls = finalRaw.toolCalls || [];
     const assistant: LlmMessage = {
