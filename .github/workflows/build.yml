@@ -71,9 +71,9 @@ jobs:
           # По тегам собираем только Windows (фокус релизов); на пушах/PR по main — все платформы.
           # arm64 собираем кроссом с x64: у electron-builder 24 нет arm64-бинарника fpm для .deb
           if [ "$REF_TYPE" = "tag" ]; then
-            entries='[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"}]'
+            entries='{"include":[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"}]}'
           else
-            entries='[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"},{"artifact":"macos-universal","os":"macos-latest","script":"dist:mac"},{"artifact":"linux-x64","os":"ubuntu-latest","script":"dist:linux"},{"artifact":"linux-arm64","os":"ubuntu-latest","script":"dist:linux:arm64"}]'
+            entries='{"include":[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"},{"artifact":"macos-universal","os":"macos-latest","script":"dist:mac"},{"artifact":"linux-x64","os":"ubuntu-latest","script":"dist:linux"},{"artifact":"linux-arm64","os":"ubuntu-latest","script":"dist:linux:arm64"}]}'
           fi
           echo "matrix=$entries" >> "$GITHUB_OUTPUT"
           echo "$entries"
