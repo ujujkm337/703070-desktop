@@ -1,0 +1,14 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: curl probe worker
+        run: |
+          for kb in 4 8 32; do
+            curl -sS -m 15 "https://voice-chat-probe.kleshnya-dimon.workers.dev/plain?kb=$kb" -o /tmp/p.out -w "kb=$kb HTTP %{http_code} total %{time_total} size %{size_download} exit %{exitcode}\n" || true
+            wc -c /tmp/p.out
+          done
+          curl -sS -m 15 "https://api.703070.xyz/agent" -o /tmp/a.html -w "agent HTTP %{http_code} total %{time_total} size %{size_download} exit %{exitcode}\n" || true
+          wc -c /tmp/a.html
