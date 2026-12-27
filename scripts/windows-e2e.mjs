@@ -1,9 +1,11 @@
 // Windows-E2E на GitHub Actions (windows-latest): настоящий Electron-процесс
-// приложения против локального мок-шлюза. Две фазы:
+// приложения против локального мок-шлюза. Три фазы:
 //  1) holdopen — finish+[DONE] при открытом сокете: стрим гаснет по терминалу.
 //  2) stall — контент пошёл и поток замер навсегда (только :ping): клиент
 //     обязан сам завершить частичный ответ (~20 с) с плашкой обрыва и кнопкой
 //     «Продолжить ответ», а не висеть в «СТРИМИНГ…».
+//  3) segmented — длинный ответ шлюз режет на части (703070_xfer), клиент
+//     прозрачно добирает сегменты через /v1/chat/segment и показывает всё.
 // Запуск: node scripts/windows-e2e.mjs   (нужен playwright-core, в CI ставится --no-save)
 // ВАЖНО: никаких page.evaluate/waitForFunction — CSP приложения (script-src 'self')
 // запрещает eval в главном мире. Только locator-API (изолированный utility-world).
@@ -123,6 +125,25 @@ try {
   await page.screenshot({ path: 'e2e-stall.png' });
   resultLines.push(`OK phase=stall elapsedMs=${elapsed2}`);
   log(`phase2 done in ${elapsed2}ms`);
+
+  // --- Фаза 3: segmented (первый сегмент + остаток отдельным запросом) ---
+  await stopMock();
+  startMock('segmented');
+  await waitMockReady();
+  await box.fill('проверка сегментов');
+  await box.press('Enter');
+  log('phase3 sent, жду сборку сегментов…');
+  const elapsed3 = await pollUntil('segmented', 30000, async () => {
+    const hasPart1 = (await page.getByText('Первая часть ответа.').count()) > 0;
+    const hasPart2 = (await page.getByText('Сегменты собраны полностью.').count()) > 0;
+    const streamingCount = await page.locator('.streaming-ind').count();
+    const stopCount = await page.getByRole('button', { name: 'Стоп' }).count();
+    return { ok: hasPart1 && hasPart2 && streamingCount === 0 && stopCount === 0, hasPart1, hasPart2, streamingCount, stopCount };
+  });
+  if (!phaseOut.includes('/v1/chat/segment')) throw new Error('клиент не запросил /v1/chat/segment (phase3)');
+  await page.screenshot({ path: 'e2e-segmented.png' });
+  resultLines.push(`OK phase=segmented elapsedMs=${elapsed3}`);
+  log(`phase3 done in ${elapsed3}ms`);
 
   writeFileSync('e2e-result.txt', resultLines.join('\n') + '\n--- mock log ---\n' + allMockOut);
   log('WINDOWS_E2E_OK');

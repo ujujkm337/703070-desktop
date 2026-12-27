@@ -1,6 +1,6 @@
 {
   "name": "703070-desktop",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "description": "703070 — десктопный ИИ-агент для программирования: чат, diff-подтверждения, инструменты в проекте, device-login, Paper Swiss UI без CDN и телеметрии.",
   "main": "dist-electron/main/main.js",
   "author": "ujujkm337",

@@ -540,6 +540,10 @@ export class ApiClient {
         'Content-Length': String(bodyBuf.length),
         Accept: 'text/event-stream, application/json',
         'User-Agent': this.userAgent,
+        // Сегментированный ответ: шлюз режет длинный SSE на части ~1.6 КБ,
+        // которые клиент добирает через /v1/chat/segment (обход обрыва
+        // длинных ответов Cloudflare Workers на российских маршрутах).
+        'X-703070-Segment': '1',
       };
       if (args.apiKey) headers.Authorization = `Bearer ${args.apiKey}`;
 
@@ -555,6 +559,9 @@ export class ApiClient {
       let lastProgressAt = 0;
       let hardTimer: NodeJS.Timeout | null = null;
       let firstEventSeen = false;
+      let xferState: { id: string; nextPart: number; total: number } | null = null;
+      let xferScanTail = '';
+      let continuing = false;
       const measureProgress = () =>
         state.content.length +
         state.reasoning.length +
@@ -673,6 +680,203 @@ export class ApiClient {
         }, this.idleTimeoutMs);
       };
 
+      const handleSseText = (text: string, fromInitial: boolean): void => {
+        if (!text) return;
+        // [DONE] парсер событий не отдаёт — помечаем маркер конца по сырью
+        // (с хвостом на случай разреза между чанками/сегментами).
+        const scanText = doneScanTail + text;
+        if (scanText.includes('[DONE]')) sawDone = true;
+        doneScanTail = scanText.slice(-8);
+        // Служебный маркер сегментации от шлюза (в отдельном SSE-событии).
+        const xscan = xferScanTail + text;
+        const xm = /"703070_xfer"\s*:\s*"([A-Za-z0-9_-]+):(\d+):(\d+)"/.exec(xscan);
+        if (xm) {
+          xferState = {
+            id: xm[1],
+            nextPart: Number(xm[2]),
+            total: Number(xm[3]),
+          };
+        }
+        xferScanTail = xscan.slice(-220);
+        const events = parser.push(text);
+        if (fromInitial && events.length > 0 && !firstEventSeen) {
+          firstEventSeen = true;
+          // Провайдер взялся за ответ (первое событие), но контента ещё нет:
+          // вооружаем сторож прогресса — реальный текст должен пойти в
+          // пределах idle-окна. Дедлайн первого токена здесь НЕ снимаем:
+          // его снимает только первый реальный прогресс (ниже).
+          armIdle();
+        }
+        for (const event of events) {
+          const beforeProgress = progressLen;
+          applyStreamChunk(state, event);
+          noteProgress();
+          if (progressLen > beforeProgress) {
+            // Прогресс есть: это настоящий чанк для ретрай-логики, и он
+            // снимает дедлайн первого токена. Пустые события чанком не
+            // считаются: после них повтор на другом хосте ещё уместен.
+            markChunk();
+            if (firstTokenTimer) {
+              clearTimeout(firstTokenTimer);
+              firstTokenTimer = null;
+            }
+          }
+          if (state.finishReason) armIdle();
+          try {
+            args.onChunk(event);
+          } catch {
+            // рендерер мог закрыться — стрим не ломаем
+          }
+        }
+        if (!settled && (state.finishReason || sawDone)) {
+          this.debug(`stream: терминал (finish=${state.finishReason || '-'} done=${sawDone}) — финализация без EOF`);
+          finishFromStream();
+          return;
+        }
+        // Guard against lost/stale stall timers: if real progress had
+        // already happened and only :ping/empty bytes keep arriving, finalize
+        // the partial answer once the stall window elapsed. Checked AFTER
+        // processing this chunk, so a late real token is never discarded.
+        if (
+          !settled &&
+          progressLen > 0 &&
+          lastProgressAt > 0 &&
+          Date.now() - lastProgressAt >= this.stallCompleteMs
+        ) {
+          this.debug(`stream stall-guard: тишина ${Date.now() - lastProgressAt}ms после прогресса ${progressLen}, финализирую частично`);
+          finishFromStream('stall');
+        }
+      };
+
+      const requestSegment = (id: string, part: number): Promise<string> => {
+        return new Promise((resolveSeg, rejectSeg) => {
+          const segUrl = new URL(`${trimBase(base)}/v1/chat/segment?id=${encodeURIComponent(id)}&part=${part}`);
+          const segMod = segUrl.protocol === 'https:' ? https : http;
+          const segHeaders: Record<string, string> = {
+            Accept: 'text/event-stream, application/json',
+            'User-Agent': this.userAgent,
+          };
+          if (args.apiKey) segHeaders.Authorization = `Bearer ${args.apiKey}`;
+          const abortErr = () => {
+            const e = new Error('Запрос отменён пользователем') as Error & { name: string };
+            e.name = 'AbortError';
+            return e;
+          };
+          if (args.signal?.aborted) {
+            rejectSeg(abortErr());
+            return;
+          }
+          const segReq = segMod.request(
+            {
+              protocol: segUrl.protocol,
+              hostname: segUrl.hostname,
+              port: segUrl.port ? Number(segUrl.port) : undefined,
+              path: segUrl.pathname + segUrl.search,
+              method: 'GET',
+              headers: segHeaders,
+              family: 4,
+              agent: false,
+            },
+            (segRes) => {
+              const status = segRes.statusCode || 0;
+              const bufs: Buffer[] = [];
+              segRes.on('data', (c: Buffer) => bufs.push(c));
+              segRes.on('end', () => {
+                cleanup();
+                const bodyText = Buffer.concat(bufs).toString('utf8');
+                if (status < 200 || status >= 300) {
+                  rejectSeg(new HttpRequestError(status, bodyText));
+                } else {
+                  resolveSeg(bodyText);
+                }
+              });
+              segRes.on('error', (err) => {
+                cleanup();
+                rejectSeg(err);
+              });
+            },
+          );
+          req = segReq;
+          const segTimer = setTimeout(() => {
+            segReq.destroy(networkTimeoutError(base, '/v1/chat/segment', 5_000));
+          }, 5_000);
+          const onSegAbort = () => segReq.destroy(abortErr());
+          const cleanup = () => {
+            clearTimeout(segTimer);
+            try {
+              args.signal?.removeEventListener('abort', onSegAbort);
+            } catch {
+              // ignore
+            }
+          };
+          args.signal?.addEventListener('abort', onSegAbort);
+          segReq.on('error', (err) => {
+            cleanup();
+            rejectSeg(err);
+          });
+          segReq.end();
+        });
+      };
+
+      const continueFromSegments = async (): Promise<void> => {
+        if (continuing || settled) return;
+        continuing = true;
+        try {
+          while (!settled && xferState) {
+            // Пока добираем сегмент, не считаем паузу зависанием: каждый
+            // следующий сегмент — отдельный короткий запрос с ретраями.
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+            }
+            if (args.signal?.aborted) {
+              const e = new Error('Запрос отменён пользователем') as Error & { name: string };
+              e.name = 'AbortError';
+              fail(e);
+              return;
+            }
+            const cursor = xferState;
+            this.debug(`stream: сегмент ${cursor.nextPart + 1}/${cursor.total} (${cursor.id.slice(0, 8)}…)`);
+            let segText: string | null = null;
+            let lastErr: unknown = null;
+            for (let attempt = 1; attempt <= 5 && segText === null; attempt += 1) {
+              try {
+                segText = await requestSegment(cursor.id, cursor.nextPart);
+              } catch (err) {
+                lastErr = err;
+                if (err instanceof Error && err.name === 'AbortError') break;
+                if (attempt < 5) await sleep(300);
+              }
+            }
+            if (segText === null) {
+              fail(lastErr || new Error('Не удалось загрузить продолжение ответа.'));
+              return;
+            }
+            if (settled) return;
+            armLiveness();
+            xferState = null;
+            handleSseText(segText, false);
+            if (settled) return;
+            if (state.error) {
+              fail(new Error(state.error));
+              return;
+            }
+            if (state.finishReason || sawDone) {
+              finishFromStream();
+              return;
+            }
+            if (!xferState) {
+              fail(new Error('Ответ оборвался: поток закрыт без финального события. Текст до обрыва сохранён — можно продолжить.'));
+              return;
+            }
+          }
+        } catch (err) {
+          fail(err);
+        } finally {
+          continuing = false;
+        }
+      };
+
       // Absolute stream ceiling: even if a broken provider/proxy sends
       // keepalive pings forever and some timer path is missed, finish the
       // partial answer instead of keeping the UI in "СТРИМИНГ…" indefinitely.
@@ -730,72 +934,10 @@ export class ApiClient {
               return;
             }
             const text = decoder.decode(chunk, { stream: true });
-            // [DONE] парсер событий не отдаёт — помечаем маркер конца по сырью
-            // (с хвостом на случай разреза между чанками).
-            const scanText = doneScanTail + text;
-            if (scanText.includes('[DONE]')) sawDone = true;
-            doneScanTail = scanText.slice(-8);
-            const events = parser.push(text);
-            if (events.length > 0 && !firstEventSeen) {
-              firstEventSeen = true;
-              // Провайдер взялся за ответ (первое событие), но контента ещё нет:
-              // вооружаем сторож прогресса — реальный текст должен пойти в
-              // пределах idle-окна. Дедлайн первого токена здесь НЕ снимаем:
-              // его снимает только первый реальный прогресс (ниже). Раньше
-              // любой первый чанк (хоть пустой role-only) снимал дедлайн, а
-              // сторож прогресса ещё не был вооружён — провайдер молчал,
-              // шлюз слал :ping, liveness грелся, и стрим висел вечно.
-              armIdle();
-            }
-            for (const event of events) {
-              const beforeProgress = progressLen;
-              applyStreamChunk(state, event);
-              noteProgress();
-              if (progressLen > beforeProgress) {
-                // Прогресс есть: это настоящий чанк для ретрай-логики, и он
-                // снимает дедлайн первого токена. Пустые события чанком не
-                // считаются: после них повтор на другом хосте ещё уместен.
-                markChunk();
-                if (firstTokenTimer) {
-                  clearTimeout(firstTokenTimer);
-                  firstTokenTimer = null;
-                }
-              }
-              if (state.finishReason) armIdle();
-              try {
-                args.onChunk(event);
-              } catch {
-                // рендерер мог закрыться — стрим не ломаем
-              }
-            }
-            if (!settled && (state.finishReason || sawDone)) {
-              this.debug(`stream: терминал (finish=${state.finishReason || '-'} done=${sawDone}) — финализация без EOF`);
-              // Провайдер объявил завершение (finish+[DONE]) — финализируем
-              // сразу, не дожидаясь EOF: часть шлюзов/провайдеров держит сокет
-              // открытым после [DONE] (или тело просто не закрывается), и
-              // ожидание конца тела показывало вечный «СТРИМИНГ…» при готовом
-              // ответе на экране.
-              finishFromStream();
-              return;
-            }
-            // Guard against lost/stale stall timers: if real progress had
-            // already happened and only :ping/empty bytes keep arriving, finalize
-            // the partial answer once the stall window elapsed. Checked AFTER
-            // processing this chunk, so a late real token is never discarded.
-            if (
-              !settled &&
-              progressLen > 0 &&
-              lastProgressAt > 0 &&
-              Date.now() - lastProgressAt >= this.stallCompleteMs
-            ) {
-              this.debug(`stream stall-guard: тишина ${Date.now() - lastProgressAt}ms после прогресса ${progressLen}, финализирую частично`);
-              finishFromStream('stall');
-              return;
-            }
+            handleSseText(text, true);
           });
           res.on('end', () => {
             if (settled) return;
-            clearTimers();
             try {
               if (isJson) {
                 const text = Buffer.concat(jsonChunks).toString('utf8');
@@ -805,8 +947,30 @@ export class ApiClient {
                 args.onChunk(parsed);
               } else {
                 const tail = decoder.decode();
-                const events = [...parser.push(tail), ...parser.flush()];
-                for (const event of events) {
+                if (tail) handleSseText(tail, true);
+              }
+            } catch (err) {
+              fail(err);
+              return;
+            }
+            if (settled) return;
+            if (state.error) {
+              fail(new Error(state.error));
+              return;
+            }
+            if (!isJson && (state.finishReason || sawDone)) {
+              finishFromStream();
+              return;
+            }
+            if (!isJson && xferState && xferState.nextPart < xferState.total) {
+              // Конец сегмента: добираем остаток ответа отдельными запросами,
+              // не показывая пользователю обрыв и не теряя уже полученный текст.
+              void continueFromSegments();
+              return;
+            }
+            if (!isJson && !state.finishReason && !sawDone) {
+              try {
+                for (const event of parser.flush()) {
                   applyStreamChunk(state, event);
                   try {
                     args.onChunk(event);
@@ -814,20 +978,22 @@ export class ApiClient {
                     // ignore
                   }
                 }
+              } catch {
+                // ignore
               }
-            } catch (err) {
-              fail(err);
-              return;
-            }
-            if (state.error) {
-              fail(new Error(state.error));
-              return;
-            }
-            if (!isJson && !state.finishReason && !sawDone) {
+              if (state.error) {
+                fail(new Error(state.error));
+                return;
+              }
+              if (state.finishReason || sawDone) {
+                finishFromStream();
+                return;
+              }
               // Чистый EOF без финала: ответ обрезан посреди — не выдаём за готовый.
               fail(new Error('Ответ оборвался: поток закрыт без финального события. Текст до обрыва сохранён — можно продолжить.'));
               return;
             }
+            clearTimers();
             settled = true;
             resolve({
               content: state.content,
@@ -849,7 +1015,7 @@ export class ApiClient {
       const onAbort = () => {
         const err = new Error('Запрос отменён пользователем') as Error & { name: string };
         err.name = 'AbortError';
-        req.destroy(err);
+        req?.destroy(err);
       };
       if (args.signal) {
         if (args.signal.aborted) {

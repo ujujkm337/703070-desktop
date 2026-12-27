@@ -1,6 +1,8 @@
 // Локальный мок шлюза 703070 для Windows-E2E (node scripts/mock-gateway.mjs)
 // Режимы стрима: holdopen (по умолчанию) — finish+[DONE], сокет ОТКРЫТ (:ping);
-// normal — finish+[DONE] и закрытие. Задаётся env MOCK_MODE, порт MOCK_PORT.
+// normal — finish+[DONE] и закрытие; stall — контент и вечная тишина;
+// segmented — первый сегмент + маркер 703070_xfer, остаток через /v1/chat/segment.
+// Задаётся env MOCK_MODE, порт MOCK_PORT.
 import http from 'node:http';
 
 const PORT = Number(process.env.MOCK_PORT || 8787);
@@ -53,10 +55,26 @@ const server = http.createServer((req, res) => {
     if (url.startsWith('/api/desktop/state')) return json(res, 200, { ok: true, state: null });
     if (url.startsWith('/api/health') || url.startsWith('/health')) return json(res, 200, { ok: true });
     if (url.startsWith('/v1/models')) return json(res, 200, { data: [{ id: 'mock-1' }] });
+    if (url.startsWith('/v1/chat/segment')) {
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Сегменты собраны полностью.' }, finish_reason: null }] })}\n\n`);
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
     if (url.startsWith('/v1/chat/completions')) {
       chatCount += 1;
       console.log(`MOCK_CHAT count=${chatCount} mode=${MODE}`);
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' });
+      if (MODE === 'segmented') {
+        res.write(': connected\n\n');
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { role: 'assistant' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Первая часть ответа. ' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ '703070_xfer': 'mockseg1234567890abcdef:1:2' })}\n\n`);
+        res.end();
+        return;
+      }
       if (MODE === 'stall') {
         // Контент пошёл — и тишина навсегда: ни finish, ни [DONE], ни EOF,
         // только :ping. Клиент обязан сам завершить частичный ответ (stall).

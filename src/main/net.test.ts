@@ -30,8 +30,10 @@ describe('candidateBases', () => {
 let server: http.Server;
 let baseUrl = '';
 let lastChatBody: Record<string, unknown> | null = null;
-let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' | 'holdopen' | 'hang' = 'ok';
+let lastChatHeaders: http.IncomingHttpHeaders | null = null;
+let chatMode: 'ok' | 'flaky' | 'partial' | 'pinghang' | 'silent' | 'pingstall' | 'emptyevents' | 'truncated' | 'roleping' | 'holdopen' | 'hang' | 'segmented' | 'segmentretry' = 'ok';
 let chatAttempts = 0;
+let segmentRequests = 0;
 
 beforeAll(async () => {
   server = http.createServer((req, res) => {
@@ -39,6 +41,27 @@ beforeAll(async () => {
     if (req.method === 'GET' && url === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'GET' && url.startsWith('/v1/chat/segment')) {
+      segmentRequests += 1;
+      const u = new URL(url, 'http://127.0.0.1');
+      const part = Number(u.searchParams.get('part'));
+      if (chatMode === 'segmentretry' && segmentRequests === 1) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'temporary' } }));
+        return;
+      }
+      if ((chatMode === 'segmented' || chatMode === 'segmentretry') && part === 1) {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'вторая часть ответа' }, finish_reason: null }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'no segment' } }));
       return;
     }
     if (req.method === 'POST' && url === '/api/agent/device') {
@@ -63,6 +86,7 @@ beforeAll(async () => {
       req.on('data', (c) => chunks.push(c as Buffer));
       req.on('end', () => {
         lastChatBody = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+        lastChatHeaders = req.headers;
         chatAttempts += 1;
         if (chatMode === 'flaky' && chatAttempts === 1) {
           req.socket.destroy();
@@ -104,6 +128,15 @@ beforeAll(async () => {
           // Контент и чистый EOF без finish_reason и без [DONE].
           res.writeHead(200, { 'Content-Type': 'text/event-stream' });
           res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'начало ответа' } }] })}\n\n`);
+          res.end();
+          return;
+        }
+        if (chatMode === 'segmented' || chatMode === 'segmentretry') {
+          // Как шлюз на длинном ответе: первый сегмент + служебный маркер
+          // следующего сегмента, без finish/[DONE]; остаток — отдельным GET.
+          res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'первая часть ' }, finish_reason: null }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ '703070_xfer': 'mockseg1234567890abcdef:1:2' })}\n\n`);
           res.end();
           return;
         }
@@ -518,6 +551,50 @@ describe('ApiClient против локального мока', () => {
     } finally {
       chatMode = 'ok';
       chatAttempts = 0;
+    }
+  });
+
+  it('chatStream: сегментированный ответ шлюза собирается прозрачно (X-703070-Segment)', async () => {
+    chatMode = 'segmented';
+    chatAttempts = 0;
+    segmentRequests = 0;
+    lastChatHeaders = null;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      const final = await client.chatStream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => undefined,
+      });
+      expect(lastChatHeaders?.['x-703070-segment']).toBe('1');
+      expect(final.content).toBe('первая часть вторая часть ответа');
+      expect(final.finishReason).toBe('stop');
+      expect(segmentRequests).toBe(1);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+      segmentRequests = 0;
+    }
+  });
+
+  it('chatStream: сегмент с временной ошибкой 503 повторяется клиентом', async () => {
+    chatMode = 'segmentretry';
+    chatAttempts = 0;
+    segmentRequests = 0;
+    try {
+      const client = new ApiClient({ customBase: baseUrl, userAgent: 'test/0' });
+      const started = Date.now();
+      const final = await client.chatStream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onChunk: () => undefined,
+      });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(final.content).toBe('первая часть вторая часть ответа');
+      expect(final.finishReason).toBe('stop');
+      expect(segmentRequests).toBe(2);
+    } finally {
+      chatMode = 'ok';
+      chatAttempts = 0;
+      segmentRequests = 0;
     }
   });
 

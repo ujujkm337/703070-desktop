@@ -865,8 +865,10 @@ export default function App() {
       }
       if (delta.content || delta.reasoning || hasToolCalls) {
         sawProgress = true;
-        armIdle();
       }
+      // Любой чанк от main (включая служебный маркер сегмента) — признак
+      // живого канала: сторож не должен рубить сборку длинного ответа.
+      armIdle();
       if (delta.content || delta.reasoning) onDelta(delta);
     });
     try {
