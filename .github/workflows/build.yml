@@ -57,30 +57,34 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  plan:
+    name: Plan build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          # По тегам собираем только Windows (фокус релизов); на пушах/PR по main — все платформы.
+          # arm64 собираем кроссом с x64: у electron-builder 24 нет arm64-бинарника fpm для .deb
+          if [ "$REF_TYPE" = "tag" ]; then
+            entries='[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"}]'
+          else
+            entries='[{"artifact":"windows-x64","os":"windows-latest","script":"dist:win"},{"artifact":"macos-universal","os":"macos-latest","script":"dist:mac"},{"artifact":"linux-x64","os":"ubuntu-latest","script":"dist:linux"},{"artifact":"linux-arm64","os":"ubuntu-latest","script":"dist:linux:arm64"}]'
+          fi
+          echo "matrix=$entries" >> "$GITHUB_OUTPUT"
+          echo "$entries"
+
   build:
     name: Build (${{ matrix.artifact }})
-    # Релизы по тегам собираем только Windows (фокус проекта); на обычных
-    # пушах/PR по main полный набор платформ остаётся в CI.
-    if: ${{ github.ref_type != 'tag' || matrix.os == 'windows-latest' }}
-    needs: test
+    needs: [test, plan]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - artifact: windows-x64
-            os: windows-latest
-            script: dist:win
-          - artifact: macos-universal
-            os: macos-latest
-            script: dist:mac
-          - artifact: linux-x64
-            os: ubuntu-latest
-            script: dist:linux
-          # arm64 собираем кроссом с x64: у electron-builder 24 нет arm64-бинарника fpm для .deb
-          - artifact: linux-arm64
-            os: ubuntu-latest
-            script: dist:linux:arm64
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       # Сборки неподписанные: не ищем сертификаты/нотаризацию в CI.
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
